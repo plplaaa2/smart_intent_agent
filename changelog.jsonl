@@ -1,1 +1,4 @@
 {"date":"2026-11-27","dev_version":"dev-0001","summary":"Establish design and repository skeleton."}
+{"date":"2026-11-27","dev_version":"dev-0002","summary":"Add the HACS metadata and Home Assistant integration skeleton."}
+{"date":"2026-11-27","dev_version":"dev-0003","summary":"Document plplaaa2/intents dev as the source for Korean intent sentences and slots."}
+{"date":"2026-11-27","dev_version":"dev-0004","summary":"Register a Korean Assist agent that delegates each request to the built-in Home Assistant agent."}

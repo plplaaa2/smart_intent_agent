@@ -7,3 +7,4 @@
 {"date":"2026-11-28","dev_version":"dev-0007","summary":"Add a reconfigurable LLM fallback for general questions without a matching local intent."}
 {"date":"2026-11-28","dev_version":"dev-0008","summary":"Preview STT correction candidates before LLM fallback and allow control-enabled fallback agents."}
 {"date":"2026-11-28","dev_version":"dev-0009","summary":"Resolve computed Assist aliases and ignore non-text labels during correction."}
+{"date":"2026-11-28","dev_version":"dev-0010","summary":"Expose correction diagnostics in Assist intent response extra_data."}

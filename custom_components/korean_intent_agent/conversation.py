@@ -83,8 +83,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             conversation_id=chat_log.conversation_id,
         )
         default_agent = conversation.async_get_agent(self.hass)
-        if await self._async_check_correction(local_input, default_agent):
-            return result
+        correction_debug = await self._async_check_correction(local_input, default_agent)
+        if correction_debug is not None:
+            self._add_correction_debug(result.response, correction_debug)
+            if correction_debug["keep_local"]:
+                return result
         if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
             return result
 
@@ -128,11 +131,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         self,
         user_input: conversation.ConversationInput,
         default_agent: conversation.ConversationEntity | conversation.AbstractConversationAgent | None,
-    ) -> bool:
-        """Return whether the correction result must stay on the local path."""
+    ) -> dict[str, object] | None:
+        """Return correction diagnostics and whether the result stays local."""
         options = self.entry.options
         if not options.get(MASTER, SWITCH_DEFAULTS[MASTER]):
-            return False
+            return None
 
         enabled = {
             kind
@@ -156,19 +159,42 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                         preview = "unresolved_target"
                     else:
                         preview = "matched"
+        keep_local = preview in {"matched", "unresolved_target", "unavailable"} or (
+            correction.details["reason"] == "ambiguous_target"
+        )
+        diagnostics: dict[str, object] = {
+            "mode": "correction_preview",
+            "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
+            "intent_preview": preview,
+            "keep_local": keep_local,
+            **correction.details,
+        }
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
                 "source": "korean_intent_agent",
-                "mode": "correction_preview",
-                "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
-                "intent_preview": preview,
-                **correction.details,
+                **diagnostics,
             },
         )
-        return preview in {"matched", "unresolved_target", "unavailable"} or (
-            correction.details["reason"] == "ambiguous_target"
-        )
+        return diagnostics
+
+    @staticmethod
+    def _add_correction_debug(
+        response: intent.IntentResponse, diagnostics: dict[str, object]
+    ) -> None:
+        """Expose correction diagnostics in the Assist intent output."""
+        plain_speech = response.speech.get("plain")
+        if plain_speech is None:
+            return
+        existing = plain_speech.get("extra_data")
+        correction_data = {"korean_intent_agent": diagnostics}
+        if isinstance(existing, dict):
+            extra_data = {**existing, **correction_data}
+        elif existing is None:
+            extra_data = correction_data
+        else:
+            extra_data = {"original": existing, **correction_data}
+        response.async_set_speech(plain_speech.get("speech", ""), extra_data=extra_data)
 
     @callback
     def _correction_targets(self) -> list[Target]:

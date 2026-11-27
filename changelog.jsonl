@@ -2,3 +2,4 @@
 {"date":"2026-11-27","dev_version":"dev-0002","summary":"Add the HACS metadata and Home Assistant integration skeleton."}
 {"date":"2026-11-27","dev_version":"dev-0003","summary":"Document plplaaa2/intents dev as the source for Korean intent sentences and slots."}
 {"date":"2026-11-27","dev_version":"dev-0004","summary":"Register a Korean Assist agent that delegates each request to the built-in Home Assistant agent."}
+{"date":"2026-11-28","dev_version":"dev-0005","summary":"Add persisted STT correction controls and trace candidate decisions without dispatching corrected commands."}

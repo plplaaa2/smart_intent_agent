@@ -4,8 +4,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-# Manage the Conversation platform lifecycle. Related files: config_flow.py, conversation.py.
-PLATFORMS = [Platform.CONVERSATION]
+# Manage the agent and its controls. Related files: conversation.py, switch.py, number.py.
+PLATFORMS = [Platform.CONVERSATION, Platform.SWITCH, Platform.NUMBER]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

@@ -12,6 +12,7 @@ AREA = "area_correction"
 NAME = "name_correction"
 ACTION = "action_correction"
 THRESHOLD = "minimum_similarity"
+FALLBACK_AGENT = "fallback_agent"
 MIN_SCORE = 80
 MAX_SCORE = 95
 DEFAULT_SCORE = 90

@@ -1,6 +1,9 @@
 """Delegate Assist requests to the built-in agent. Related files: __init__.py, config_flow.py."""
 
+from dataclasses import replace
+
 from homeassistant.components import conversation
+from homeassistant.components.conversation.default_agent import DefaultAgent
 from homeassistant.components.conversation.trace import (
     ConversationTraceEventType,
     async_conversation_trace_append,
@@ -12,7 +15,17 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .correction import Target, evaluate
-from .settings import ACTION, AREA, DEFAULT_SCORE, MASTER, NAME, SWITCH_DEFAULTS, THRESHOLD
+from .fallback import async_fallback_agents, is_general_question
+from .settings import (
+    ACTION,
+    AREA,
+    DEFAULT_SCORE,
+    FALLBACK_AGENT,
+    MASTER,
+    NAME,
+    SWITCH_DEFAULTS,
+    THRESHOLD,
+)
 
 
 async def async_setup_entry(
@@ -40,6 +53,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         """Return the language supported by this integration."""
         return ["ko"]
 
+    # Execute locally first, then check fallback eligibility. Related files: fallback.py, settings.py.
     async def _async_handle_message(
         self,
         user_input: conversation.ConversationInput,
@@ -57,7 +71,50 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             extra_system_prompt=user_input.extra_system_prompt,
         )
         self._trace_correction(user_input.text, result.response.error_code)
-        return result
+        if result.response.error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+            return result
+
+        selected = self.entry.options.get(FALLBACK_AGENT)
+        if not selected or not is_general_question(user_input.text):
+            return result
+
+        default_agent = conversation.async_get_agent(self.hass)
+        if not isinstance(default_agent, DefaultAgent):
+            return result
+        if await default_agent.async_get_or_load_intents(user_input.language) is None:
+            return result
+        local_input = replace(
+            user_input,
+            agent_id=conversation.HOME_ASSISTANT_AGENT,
+            conversation_id=chat_log.conversation_id,
+        )
+        if await default_agent.async_recognize_intent(local_input) is not None:
+            return result
+        if (
+            selected != self.entry.options.get(FALLBACK_AGENT)
+            or selected not in async_fallback_agents(self.hass, self.entry.entry_id)
+        ):
+            return result
+
+        async_conversation_trace_append(
+            ConversationTraceEventType.AGENT_DETAIL,
+            {
+                "source": "korean_intent_agent",
+                "mode": "llm_fallback",
+                "reason": "general_question_without_local_intent",
+            },
+        )
+        return await conversation.async_converse(
+            self.hass,
+            text=user_input.text,
+            conversation_id=chat_log.conversation_id,
+            context=user_input.context,
+            language=user_input.language,
+            agent_id=selected,
+            device_id=user_input.device_id,
+            satellite_id=user_input.satellite_id,
+            extra_system_prompt=user_input.extra_system_prompt,
+        )
 
     # Observe only; never dispatch a corrected intent. Related files: correction.py, settings.py.
     @callback

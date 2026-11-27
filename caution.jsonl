@@ -1,1 +1,2 @@
 {"date":"2026-11-27","note":"Home Assistant source verification does not establish runtime compatibility. Verify permissions and side effects with simulated entities."}
+{"date":"2026-11-28","note":"Entity registry aliases can include COMPUTED_NAME objects. Resolve aliases with async_get_entity_aliases before comparing them as text."}

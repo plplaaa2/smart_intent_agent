@@ -41,5 +41,7 @@ def async_fallback_agents(hass: HomeAssistant, entry_id: str) -> dict[str, str]:
         agent = conversation.async_get_agent(hass, state.entity_id)
         if not isinstance(agent, conversation.ConversationEntity) or agent is default_agent:
             continue
-        agents[state.entity_id] = state.name
+        # Keep selector labels textual. Related file: config_flow.py.
+        name = state.name
+        agents[state.entity_id] = name if isinstance(name, str) and name else state.entity_id
     return agents

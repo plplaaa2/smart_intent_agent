@@ -77,6 +77,9 @@ def evaluate(
         if kind_filter and target.kind != kind_filter:
             continue
         for label in target.labels:
+            # Only text can be normalized. Related file: conversation.py.
+            if not isinstance(label, str):
+                continue
             normalized = _normalized(label)
             if not normalized or normalized == target_text:
                 if normalized:

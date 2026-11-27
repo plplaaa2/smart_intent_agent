@@ -184,7 +184,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 continue
             if not async_should_expose(self.hass, "conversation", state.entity_id):
                 continue
-            aliases = tuple(entry.aliases) if entry else ()
+            # Resolve computed aliases before ranking. Related file: correction.py.
+            aliases = entity_registry.async_get_entity_aliases(self.hass, entry) if entry else ()
             targets.append(Target("name", state.entity_id, (state.name, *aliases)))
             if state.domain != "light":
                 continue

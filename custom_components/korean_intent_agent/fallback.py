@@ -28,7 +28,7 @@ def is_general_question(text: str) -> bool:
 
 @callback
 def async_fallback_agents(hass: HomeAssistant, entry_id: str) -> dict[str, str]:
-    """List available conversation entities without Home Assistant control."""
+    """List available fallback entities for the options flow and dispatch."""
     registry = entity_registry.async_get(hass)
     default_agent = conversation.async_get_agent(hass)
     agents = {}
@@ -40,8 +40,6 @@ def async_fallback_agents(hass: HomeAssistant, entry_id: str) -> dict[str, str]:
             continue
         agent = conversation.async_get_agent(hass, state.entity_id)
         if not isinstance(agent, conversation.ConversationEntity) or agent is default_agent:
-            continue
-        if agent.supported_features & conversation.ConversationEntityFeature.CONTROL:
             continue
         agents[state.entity_id] = state.name
     return agents

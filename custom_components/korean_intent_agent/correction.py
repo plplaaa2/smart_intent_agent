@@ -22,6 +22,14 @@ class Target:
     labels: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Correction:
+    """Keep the candidate separate from metadata sent to Assist traces."""
+
+    details: dict[str, str | int]
+    candidate: str | None = None
+
+
 def _normalized(text: str) -> str:
     return unicodedata.normalize("NFD", "".join(text.casefold().split()))
 
@@ -42,26 +50,29 @@ def _score(left: str, right: str) -> int:
     return 100 * (width - row[-1]) // width
 
 
+# Build a local-only candidate and safe trace metadata. Related file: conversation.py.
 def evaluate(
     text: str, targets: list[Target], enabled: set[str], threshold: int
-) -> dict[str, str | int]:
-    """Return diagnostic metadata without including utterances or target identities."""
+) -> Correction:
+    """Replace only the target span when one candidate clears both score limits."""
     text = text.strip()
     if len(text) > 100 or _COMPOUND.search(text):
-        return {"decision": "skipped", "reason": "unsupported_shape"}
+        return Correction({"decision": "skipped", "reason": "unsupported_shape"})
     if not (command := _ACTION.fullmatch(text)):
-        return {"decision": "skipped", "reason": "action_unclear"}
+        return Correction({"decision": "skipped", "reason": "action_unclear"})
 
     target_text = command["target"]
+    start, end = command.span("target")
     kind_filter = None
     if light := _LIGHT.fullmatch(target_text):
         if not light["area"]:
-            return {"decision": "skipped", "reason": "intent_area_context"}
+            return Correction({"decision": "skipped", "reason": "intent_area_context"})
         target_text = light["area"]
+        end = start + light.end("area")
         kind_filter = "area"
     target_text = _normalized(target_text)
 
-    scores: dict[tuple[str, str], int] = {}
+    scores: dict[tuple[str, str], tuple[int, str]] = {}
     for target in targets:
         if kind_filter and target.kind != kind_filter:
             continue
@@ -69,16 +80,18 @@ def evaluate(
             normalized = _normalized(label)
             if not normalized or normalized == target_text:
                 if normalized:
-                    return {"decision": "skipped", "reason": "exact_target"}
+                    return Correction({"decision": "skipped", "reason": "exact_target"})
                 continue
             key = (target.kind, target.identity)
-            scores[key] = max(scores.get(key, 0), _score(target_text, normalized))
+            score = _score(target_text, normalized)
+            if key not in scores or score > scores[key][0]:
+                scores[key] = (score, label)
 
     if not scores:
-        return {"decision": "skipped", "reason": "no_candidates"}
-    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    (kind, _), top = ranked[0]
-    runner_up = ranked[1][1] if len(ranked) > 1 else 0
+        return Correction({"decision": "skipped", "reason": "no_candidates"})
+    ranked = sorted(scores.items(), key=lambda item: item[1][0], reverse=True)
+    (kind, _), (top, label) = ranked[0]
+    runner_up = ranked[1][1][0] if len(ranked) > 1 else 0
     reason = "eligible"
     if kind not in enabled:
         reason = "category_disabled"
@@ -86,7 +99,7 @@ def evaluate(
         reason = "below_threshold"
     elif top - runner_up < _MIN_GAP:
         reason = "ambiguous_target"
-    return {
+    details = {
         "decision": "candidate_only" if reason == "eligible" else "skipped",
         "reason": reason,
         "kind": kind,
@@ -95,3 +108,5 @@ def evaluate(
         "runner_up": runner_up,
         "threshold": threshold,
     }
+    candidate = text[:start] + label + text[end:] if reason == "eligible" else None
+    return Correction(details, candidate)

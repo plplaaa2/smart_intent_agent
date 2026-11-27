@@ -53,7 +53,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         """Return the language supported by this integration."""
         return ["ko"]
 
-    # Execute locally first, then check fallback eligibility. Related files: fallback.py, settings.py.
+    # Check the original and corrected text before LLM fallback. Related files: correction.py, fallback.py.
     async def _async_handle_message(
         self,
         user_input: conversation.ConversationInput,
@@ -70,24 +70,31 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             satellite_id=user_input.satellite_id,
             extra_system_prompt=user_input.extra_system_prompt,
         )
-        self._trace_correction(user_input.text, result.response.error_code)
-        if result.response.error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+        error_code = result.response.error_code
+        if error_code not in (
+            intent.IntentResponseErrorCode.NO_INTENT_MATCH,
+            intent.IntentResponseErrorCode.NO_VALID_TARGETS,
+        ):
             return result
 
-        selected = self.entry.options.get(FALLBACK_AGENT)
-        if not selected or not is_general_question(user_input.text):
-            return result
-
-        default_agent = conversation.async_get_agent(self.hass)
-        if not isinstance(default_agent, DefaultAgent):
-            return result
-        if await default_agent.async_get_or_load_intents(user_input.language) is None:
-            return result
         local_input = replace(
             user_input,
             agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
+        default_agent = conversation.async_get_agent(self.hass)
+        if await self._async_check_correction(local_input, default_agent):
+            return result
+        if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+            return result
+
+        selected = self.entry.options.get(FALLBACK_AGENT)
+        if not selected or not is_general_question(user_input.text):
+            return result
+        if not isinstance(default_agent, DefaultAgent):
+            return result
+        if await default_agent.async_get_or_load_intents(user_input.language) is None:
+            return result
         if await default_agent.async_recognize_intent(local_input) is not None:
             return result
         if (
@@ -116,19 +123,16 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             extra_system_prompt=user_input.extra_system_prompt,
         )
 
-    # Observe only; never dispatch a corrected intent. Related files: correction.py, settings.py.
-    @callback
-    def _trace_correction(
-        self, text: str, error_code: intent.IntentResponseErrorCode | None
-    ) -> None:
+    # Preview the candidate without executing it. Related files: correction.py, settings.py.
+    async def _async_check_correction(
+        self,
+        user_input: conversation.ConversationInput,
+        default_agent: conversation.ConversationEntity | conversation.AbstractConversationAgent | None,
+    ) -> bool:
+        """Return whether the correction result must stay on the local path."""
         options = self.entry.options
         if not options.get(MASTER, SWITCH_DEFAULTS[MASTER]):
-            return
-        if error_code not in (
-            intent.IntentResponseErrorCode.NO_INTENT_MATCH,
-            intent.IntentResponseErrorCode.NO_VALID_TARGETS,
-        ):
-            return
+            return False
 
         enabled = {
             kind
@@ -136,15 +140,34 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             if options.get(key, SWITCH_DEFAULTS[key])
         }
         threshold = options.get(THRESHOLD, DEFAULT_SCORE)
-        details = evaluate(text, self._correction_targets(), enabled, threshold)
+        correction = evaluate(user_input.text, self._correction_targets(), enabled, threshold)
+        preview = "not_attempted"
+        if correction.candidate is not None:
+            preview = "unavailable"
+            if isinstance(default_agent, DefaultAgent):
+                # Do not turn missing language data into a verified intent miss.
+                if await default_agent.async_get_or_load_intents(user_input.language) is not None:
+                    recognized = await default_agent.async_recognize_intent(
+                        replace(user_input, text=correction.candidate)
+                    )
+                    if recognized is None:
+                        preview = "no_match"
+                    elif recognized.unmatched_entities:
+                        preview = "unresolved_target"
+                    else:
+                        preview = "matched"
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
                 "source": "korean_intent_agent",
-                "mode": "observation",
+                "mode": "correction_preview",
                 "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
-                **details,
+                "intent_preview": preview,
+                **correction.details,
             },
+        )
+        return preview in {"matched", "unresolved_target", "unavailable"} or (
+            correction.details["reason"] == "ambiguous_target"
         )
 
     @callback

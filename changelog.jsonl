@@ -5,3 +5,4 @@
 {"date":"2026-11-28","dev_version":"dev-0005","summary":"Add persisted STT correction controls and trace candidate decisions without dispatching corrected commands."}
 {"date":"2026-11-28","dev_version":"dev-0006","summary":"Set manifest version to 0.1.0 so Home Assistant can load the custom integration."}
 {"date":"2026-11-28","dev_version":"dev-0007","summary":"Add a reconfigurable LLM fallback for general questions without a matching local intent."}
+{"date":"2026-11-28","dev_version":"dev-0008","summary":"Preview STT correction candidates before LLM fallback and allow control-enabled fallback agents."}

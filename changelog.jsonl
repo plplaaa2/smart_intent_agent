@@ -23,3 +23,4 @@
 {"date":"2026-11-28","dev_version":"dev-0023","summary":"Preserve the initial target error when a name retry yields an intent miss."}
 {"date":"2026-11-28","dev_version":"dev-0024","summary":"Continue fuzzy preview from the original text when spacing did not execute a retry."}
 {"date":"2026-11-28","dev_version":"dev-0025","summary":"Verify each action spacing slot against its named source value."}
+{"date":"2026-11-28","dev_version":"dev-0026","summary":"Record slot rejection and LLM fallback policy decisions in the cautions."}

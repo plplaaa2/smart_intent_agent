@@ -207,12 +207,18 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 else:
                     retry["reason"] = "verified_target"
             if retry["reason"] in {"verified_target", "verified_template"}:
-                result = await converse(text=local_text)
-                error_code = result.response.error_code
+                retry_result = await converse(text=local_text)
+                error_code = retry_result.response.error_code
                 retry.update({
-                    "response_type": result.response.response_type.value,
+                    "response_type": retry_result.response.response_type.value,
                     "error_code": error_code.value if error_code is not None else None,
                 })
+                # Preserve the original target error on an intent miss. Related file: correction.py.
+                if target_miss and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+                    retry["returned_original"] = True
+                    self._add_correction_debug(result.response, spacing_debug)
+                    return result
+                result = retry_result
                 self._add_correction_debug(result.response, spacing_debug)
                 if target_miss or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
                     return result

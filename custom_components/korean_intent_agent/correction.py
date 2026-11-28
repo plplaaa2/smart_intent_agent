@@ -3,12 +3,12 @@
 Related files: conversation.py, settings.py.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 import re
 import unicodedata
 
-from hassil import Intents, sample_expression
+from hassil import Expression, Group, Intents, ListReference, sample_expression
 
 _ACTION = re.compile(r"(?P<target>.+?)\s+(?:켜|꺼|열어|닫아)(?:\s*(?:줘|주세요))?$")
 _LIGHT = re.compile(r"(?:(?P<area>.+?)\s+)?(?:불|등|전등|조명)$")
@@ -29,7 +29,17 @@ class ActionSpacingCandidate:
     text: str
     intent: str
     template: str | None
-    slots: tuple[str, ...]
+    slots: dict[str, str]
+
+
+# Have HassIL sample output slot names instead of list names. Related file: conversation.py.
+def _use_slot_names(expression: Expression) -> Expression:
+    """Copy the expression paths used by sampling, leaving HA templates intact."""
+    if isinstance(expression, ListReference):
+        return replace(expression, list_name=expression.slot_name)
+    if isinstance(expression, Group):
+        return replace(expression, items=[_use_slot_names(item) for item in expression.items])
+    return expression
 
 
 def action_spacing_candidate(
@@ -41,12 +51,24 @@ def action_spacing_candidate(
         return None, "unsupported_shape"
 
     candidate = None
+    shared_rules = {
+        name: replace(rule, expression=_use_slot_names(rule.expression))
+        for name, rule in intents.expansion_rules.items()
+    }
     for intent_data in intents.intents.values():
         for data in intent_data.data:
-            rules = {**intents.expansion_rules, **data.expansion_rules}
+            rules = {
+                **shared_rules,
+                **{
+                    name: replace(rule, expression=_use_slot_names(rule.expression))
+                    for name, rule in data.expansion_rules.items()
+                },
+            }
             for sentence in data.sentences:
                 samples = sample_expression(
-                    sentence.expression, expansion_rules=rules, expand_lists=False
+                    _use_slot_names(sentence.expression),
+                    expansion_rules=rules,
+                    expand_lists=False,
                 )
                 for sample in islice(samples, 1024):
                     match = _match_action_spacing(text, sample)
@@ -68,15 +90,15 @@ def action_spacing_candidate(
     return candidate, "candidate" if candidate else "no_action_spacing_match"
 
 
-def _match_action_spacing(text: str, sample: str) -> tuple[str, tuple[str, ...]] | None:
+def _match_action_spacing(text: str, sample: str) -> tuple[str, dict[str, str]] | None:
     """Capture slots verbatim and join split words in the literal template."""
     pattern = []
     words = []
-    slot_count = 0
+    slot_names: list[str] = []
     for part in _TEMPLATE_TOKEN.findall(sample.strip()):
         if part.startswith("{") and part.endswith("}"):
-            pattern.append(f"(?P<s{slot_count}>.+?)")
-            slot_count += 1
+            pattern.append(f"(?P<s{len(slot_names)}>.+?)")
+            slot_names.append(part[1:-1])
         elif part.isspace():
             pattern.append(r"\s+")
         elif len(part) > 1:
@@ -85,7 +107,7 @@ def _match_action_spacing(text: str, sample: str) -> tuple[str, tuple[str, ...]]
             words.append(part)
         else:
             pattern.append(re.escape(part))
-    if not words or slot_count > 4:
+    if not words or len(slot_names) > 4 or len(set(slot_names)) != len(slot_names):
         return None
     match = re.fullmatch("".join(pattern), text, re.IGNORECASE)
     if match is None:
@@ -96,7 +118,9 @@ def _match_action_spacing(text: str, sample: str) -> tuple[str, tuple[str, ...]]
         corrected = corrected[:start] + "".join(text[start:end].split()) + corrected[end:]
     if corrected == text:
         return None
-    return corrected, tuple(match[f"s{index}"].strip() for index in range(slot_count))
+    return corrected, {
+        name: match[f"s{index}"].strip() for index, name in enumerate(slot_names)
+    }
 
 
 def spacing_candidate(

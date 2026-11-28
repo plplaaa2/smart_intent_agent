@@ -1,6 +1,5 @@
 """Delegate Assist requests to the built-in agent. Related files: __init__.py, config_flow.py."""
 
-from collections import Counter
 from dataclasses import replace
 from functools import partial
 
@@ -184,14 +183,15 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 elif preview.get("intent", {}).get("name") != expected:
                     retry["reason"] = "unexpected_intent"
                 elif template_candidate is not None:
-                    slot_texts = Counter(
-                        detail["text"].strip()
-                        for detail in preview.get("details", {}).values()
+                    # Compare each slot by role. Related file: correction.py.
+                    slot_texts = {
+                        name: detail["text"].strip()
+                        for name, detail in preview.get("details", {}).items()
                         if isinstance(detail.get("text"), str) and detail["text"].strip()
-                    )
+                    }
                     if (
                         preview.get("sentence_template") != template_candidate.template
-                        or slot_texts != Counter(template_candidate.slots)
+                        or slot_texts != template_candidate.slots
                     ):
                         retry["reason"] = "unexpected_slots"
                     else:

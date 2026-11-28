@@ -20,6 +20,7 @@ from .correction import (
     action_spacing_candidate,
     area_candidate,
     evaluate,
+    name_slot_candidate,
     spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
@@ -359,10 +360,23 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             target for target in targets
             if target.kind != "area" or "light" in target.domains
         ]
-        correction = evaluate(
-            user_input.text, legacy_targets, enabled, name_threshold,
-            area_threshold=area_threshold,
-        )
+        original_query = None
+        if "name" in enabled and isinstance(default_agent, DefaultAgent):
+            original_query = await default_agent.async_debug_recognize(user_input)
+        unmatched_query = (original_query or {}).get("unmatched_slots", {})
+        if (
+            (original_query or {}).get("intent", {}).get("name") == "HassGetState"
+            and set(unmatched_query) == {"name"}
+            and isinstance(unmatched_query["name"], str)
+        ):
+            correction = name_slot_candidate(
+                user_input.text, unmatched_query["name"], targets, name_threshold
+            )
+        else:
+            correction = evaluate(
+                user_input.text, legacy_targets, enabled, name_threshold,
+                area_threshold=area_threshold,
+            )
         preview = "not_attempted"
         preview_details = None
         if correction.candidate is not None:
@@ -390,9 +404,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         }
         # Verify entity identity, intent and all slots before executing. Related file: correction.py.
         if correction.candidate is not None and correction.details.get("kind") == "name":
-            original = await default_agent.async_debug_recognize(user_input) if isinstance(
-                default_agent, DefaultAgent
-            ) else None
+            original = original_query
+            if original is None and isinstance(default_agent, DefaultAgent):
+                original = await default_agent.async_debug_recognize(user_input)
             expected_id = correction.details.get("candidate_entity_id")
             expected_name = (preview_details or {}).get("intent", {}).get("name")
             original_name = (original or {}).get("intent", {}).get("name")

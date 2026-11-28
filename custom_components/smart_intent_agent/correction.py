@@ -236,6 +236,48 @@ def _score(left: str, right: str) -> int:
 
 
 # Build a local-only candidate and safe trace metadata. Related file: conversation.py.
+def name_slot_candidate(
+    text: str, unmatched: str, targets: list[Target], threshold: int
+) -> Correction:
+    """Rank exposed entity names for a single unresolved query slot."""
+    name = unmatched.strip()
+    if not name:
+        return Correction({"reason": "name_span_unclear"})
+    spans = list(re.finditer(re.escape(name), text, re.IGNORECASE))
+    if len(spans) != 1:
+        return Correction({"reason": "name_span_unclear"})
+    ranked: list[tuple[int, Target, str]] = []
+    for target in targets:
+        if target.kind != "name":
+            continue
+        labels = [label for label in target.labels if isinstance(label, str) and label.strip()]
+        if not labels:
+            continue
+        label = max(labels, key=lambda value: _score(_normalized(name), _normalized(value)))
+        ranked.append((_score(_normalized(name), _normalized(label)), target, label))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    top = ranked[0][0] if ranked else 0
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0
+    details: dict[str, object] = {
+        "kind": "name", "input": name, "top": top, "runner_up": runner_up,
+        "threshold": threshold, "candidates": len(ranked),
+        "top_candidates": [{"name": label, "score": score} for score, _, label in ranked[:3]],
+    }
+    if not ranked or top < threshold:
+        return Correction({**details, "reason": "below_threshold" if ranked else "no_candidates"})
+    if top - runner_up < _MIN_GAP:
+        return Correction({**details, "reason": "ambiguous_target"})
+    if top == 100:
+        return Correction({**details, "reason": "exact_target"})
+    _, target, label = ranked[0]
+    start, end = spans[0].span()
+    return Correction(
+        {**details, "reason": "eligible", "decision": "candidate_only",
+         "candidate_entity_id": target.identity},
+        text[:start] + label + text[end:],
+    )
+
+
 def evaluate(
     text: str,
     targets: list[Target],

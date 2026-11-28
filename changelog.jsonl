@@ -21,3 +21,4 @@
 {"date":"2026-11-28","dev_version":"dev-0021","summary":"Restore weather-only LLM priority and retain existing weather selections."}
 {"date":"2026-11-28","dev_version":"dev-0022","summary":"Route target misses to name correction and intent misses to action spacing."}
 {"date":"2026-11-28","dev_version":"dev-0023","summary":"Preserve the initial target error when a name retry yields an intent miss."}
+{"date":"2026-11-28","dev_version":"dev-0024","summary":"Continue fuzzy preview from the original text when spacing did not execute a retry."}

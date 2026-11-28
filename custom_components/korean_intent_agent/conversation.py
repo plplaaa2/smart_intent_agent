@@ -133,7 +133,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             return result
 
         spacing_debug: dict[str, object] = {}
-        spacing_preview_attempted = False
+        # Only an executed retry consumes the retry budget. Related file: correction.py.
+        spacing_retried = False
         local_text = user_input.text
         target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
         default_agent = conversation.async_get_agent(self.hass)
@@ -167,7 +168,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             }
             spacing_debug["spacing_retry"] = retry
             if reason == "candidate":
-                spacing_preview_attempted = True
                 retry["corrected_text"] = local_text
                 preview = None
                 if isinstance(default_agent, DefaultAgent):
@@ -207,6 +207,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 else:
                     retry["reason"] = "verified_target"
             if retry["reason"] in {"verified_target", "verified_template"}:
+                spacing_retried = True
                 retry_result = await converse(text=local_text)
                 error_code = retry_result.response.error_code
                 retry.update({
@@ -225,12 +226,12 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
         local_input = replace(
             user_input,
-            text=local_text,
+            text=user_input.text,
             agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
         correction_debug = None
-        if not spacing_preview_attempted:
+        if not spacing_retried:
             correction_debug = await self._async_check_correction(
                 local_input, default_agent, allow_name=target_miss
             )

@@ -8,12 +8,46 @@ import probatio
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
-from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, SelectSelectorMode
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .fallback import async_fallback_agents
-from .settings import FALLBACK_AGENT
+from .settings import (
+    ACTION,
+    ACTION_THRESHOLD,
+    AREA,
+    AREA_THRESHOLD,
+    FALLBACK_AGENT,
+    LEGACY_THRESHOLD,
+    MASTER,
+    NAME,
+    NAME_THRESHOLD,
+    SCORE_CHOICES,
+    SPACING,
+    SWITCH_DEFAULTS,
+    similarity_score,
+)
 
 DISABLED = "disabled"
+
+# Use Korean form labels without a translation bundle. Related file: settings.py.
+_SWITCH_FIELDS = {
+    MASTER: "STT 자동 보정",
+    SPACING: "띄어쓰기 보정",
+    AREA: "영역 이름 보정",
+    NAME: "기기 이름 보정",
+    ACTION: "동작 표현 보정 (준비 중)",
+}
+_SCORE_FIELDS = {
+    AREA_THRESHOLD: "영역 이름 최소 유사도",
+    NAME_THRESHOLD: "기기 이름 최소 유사도",
+    ACTION_THRESHOLD: "동작 표현 최소 유사도 (준비 중)",
+}
+_FALLBACK_FIELD = "LLM 폴백 에이전트"
 
 
 class KoreanIntentConfigFlow(ConfigFlow, domain="korean_intent_agent"):
@@ -21,11 +55,11 @@ class KoreanIntentConfigFlow(ConfigFlow, domain="korean_intent_agent"):
 
     VERSION = 1
 
-    # Open the saved fallback configuration. Related files: fallback.py, settings.py.
+    # Open the agent settings. Related files: fallback.py, settings.py.
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> FallbackOptionsFlow:
-        """Allow the fallback selection to be changed after setup."""
+        """Allow the agent settings to be changed after setup."""
         return FallbackOptionsFlow()
 
     async def async_step_user(self, user_input=None) -> ConfigFlowResult:
@@ -36,37 +70,59 @@ class KoreanIntentConfigFlow(ConfigFlow, domain="korean_intent_agent"):
 
 
 class FallbackOptionsFlow(OptionsFlow):
-    """Select or disable the conversation fallback."""
+    """Configure correction and fallback for the Korean agent."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Save the fallback choice alongside the current correction controls."""
+        """Save correction settings and the fallback choice together."""
         agents = async_fallback_agents(self.hass, self.config_entry.entry_id)
+        options = dict(self.config_entry.options)
+        saved = options.get(FALLBACK_AGENT)
         errors = {}
         if user_input is not None:
-            selected = user_input.get(FALLBACK_AGENT)
-            if selected == DISABLED or selected in agents:
-                options = dict(self.config_entry.options)
+            selected = user_input.get(_FALLBACK_FIELD)
+            if selected and (selected == DISABLED or selected == saved or selected in agents):
+                options.update({key: user_input[field] for key, field in _SWITCH_FIELDS.items()})
+                options.update({key: int(user_input[field]) for key, field in _SCORE_FIELDS.items()})
+                options.pop(LEGACY_THRESHOLD, None)
                 if selected == DISABLED:
                     options.pop(FALLBACK_AGENT, None)
                 else:
                     options[FALLBACK_AGENT] = selected
                 return self.async_create_entry(title="", data=options)
-            errors[FALLBACK_AGENT] = "invalid_agent"
+            errors[_FALLBACK_FIELD] = "invalid_agent"
 
-        saved = self.config_entry.options.get(FALLBACK_AGENT)
         choices = [{"value": DISABLED, "label": "사용 안 함"}]
         choices.extend(
             {"value": agent_id, "label": label}
             for agent_id, label in sorted(agents.items(), key=lambda item: item[1])
         )
+        if saved and saved not in agents:
+            choices.append({"value": saved, "label": f"{saved} (현재 사용할 수 없음)"})
+        score_choices = [{"value": str(score), "label": f"{score}%"} for score in SCORE_CHOICES]
         return self.async_show_form(
             step_id="init",
             data_schema=probatio.Schema(
                 {
+                    **{
+                        probatio.Required(
+                            field, default=options.get(key, SWITCH_DEFAULTS[key])
+                        ): BooleanSelector()
+                        for key, field in _SWITCH_FIELDS.items()
+                    },
+                    **{
+                        probatio.Required(
+                            field, default=str(similarity_score(options, key))
+                        ): SelectSelector(
+                            SelectSelectorConfig(
+                                options=score_choices, mode=SelectSelectorMode.DROPDOWN
+                            )
+                        )
+                        for key, field in _SCORE_FIELDS.items()
+                    },
                     probatio.Required(
-                        FALLBACK_AGENT, default=saved if saved in agents else DISABLED
+                        _FALLBACK_FIELD, default=saved or DISABLED
                     ): SelectSelector(
                         SelectSelectorConfig(options=choices, mode=SelectSelectorMode.DROPDOWN)
                     )

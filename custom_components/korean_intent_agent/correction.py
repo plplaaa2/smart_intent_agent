@@ -206,7 +206,12 @@ def _score(left: str, right: str) -> int:
 
 # Build a local-only candidate and safe trace metadata. Related file: conversation.py.
 def evaluate(
-    text: str, targets: list[Target], enabled: set[str], threshold: int
+    text: str,
+    targets: list[Target],
+    enabled: set[str],
+    threshold: int,
+    *,
+    area_threshold: int | None = None,
 ) -> Correction:
     """Replace only the target span when one candidate clears both score limits."""
     text = text.strip()
@@ -248,6 +253,8 @@ def evaluate(
         return Correction({"decision": "skipped", "reason": "no_candidates"})
     ranked = sorted(scores.items(), key=lambda item: item[1][0], reverse=True)
     (kind, _), (top, label) = ranked[0]
+    if kind == "area" and area_threshold is not None:
+        threshold = area_threshold
     runner_up = ranked[1][1][0] if len(ranked) > 1 else 0
     reason = "eligible"
     if kind not in enabled:

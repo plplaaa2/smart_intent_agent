@@ -1,41 +1,31 @@
 """Persist correction controls in config entry options.
 
-Related files: switch.py, number.py, conversation.py.
+Related files: config_flow.py, conversation.py, __init__.py.
 """
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import Entity
+from collections.abc import Mapping
 
 MASTER = "correction_enabled"
 AREA = "area_correction"
 NAME = "name_correction"
 ACTION = "action_correction"
 SPACING = "spacing_correction"
-THRESHOLD = "minimum_similarity"
+LEGACY_THRESHOLD = "minimum_similarity"
+AREA_THRESHOLD = "area_similarity"
+NAME_THRESHOLD = "name_similarity"
+ACTION_THRESHOLD = "action_similarity"
 FALLBACK_AGENT = "fallback_agent"
-MIN_SCORE = 80
-MAX_SCORE = 95
+SCORE_CHOICES = tuple(range(70, 96, 5))
 DEFAULT_SCORE = 90
 
-# Keep spacing retries enabled for existing entries. Related files: switch.py, conversation.py.
+# Keep spacing retries enabled for existing entries. Related files: config_flow.py, conversation.py.
 SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, ACTION: False, SPACING: True}
 
 
-class CorrectionSettingEntity(Entity):
-    """Share config entry persistence between correction controls."""
-
-    _attr_should_poll = False
-
-    def __init__(self, entry: ConfigEntry, key: str, name: str) -> None:
-        self.entry = entry
-        self.key = key
-        self._attr_name = name
-        self._attr_unique_id = f"{entry.entry_id}_{key}"
-
-    @callback
-    def _update_value(self, hass: HomeAssistant, value: bool | int) -> None:
-        hass.config_entries.async_update_entry(
-            self.entry, options={**self.entry.options, self.key: value}
-        )
-        self.async_write_ha_state()
+# Migrate the shared score on read. Related files: config_flow.py, conversation.py.
+def similarity_score(options: Mapping[str, object], key: str) -> int:
+    """Use the saved score or the nearest supported legacy value."""
+    value = options.get(key, options.get(LEGACY_THRESHOLD, DEFAULT_SCORE))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return DEFAULT_SCORE
+    return min(SCORE_CHOICES, key=lambda score: abs(score - value))

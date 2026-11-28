@@ -26,14 +26,16 @@ from .correction import (
 from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
+    ACTION_THRESHOLD,
     AREA,
-    DEFAULT_SCORE,
+    AREA_THRESHOLD,
     FALLBACK_AGENT,
     MASTER,
     NAME,
+    NAME_THRESHOLD,
     SPACING,
     SWITCH_DEFAULTS,
-    THRESHOLD,
+    similarity_score,
 )
 # Use the lower threshold only for read-only intents. Related file: correction.py.
 _AREA_QUERIES = {"HassClimateGetTemperature", "HassGetState", "HassTimerStatus"}
@@ -62,7 +64,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
     _attr_name = "Korea Smart Intent Agent"
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
 
-    # Share controls with the platforms. Related files: settings.py, switch.py, number.py.
+    # Share options with the settings form. Related files: settings.py, config_flow.py.
     def __init__(self, entry: ConfigEntry) -> None:
         self.entry = entry
         self._attr_unique_id = entry.entry_id
@@ -228,11 +230,12 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             for kind, key in (("area", AREA), ("name", NAME))
             if options.get(key, SWITCH_DEFAULTS[key])
         }
-        threshold = options.get(THRESHOLD, DEFAULT_SCORE)
+        area_threshold = similarity_score(options, AREA_THRESHOLD)
+        name_threshold = similarity_score(options, NAME_THRESHOLD)
         targets = self._correction_targets()
         if "area" in enabled and isinstance(default_agent, DefaultAgent):
             area_debug = await self._async_preview_area(
-                user_input, default_agent, targets, threshold
+                user_input, default_agent, targets, area_threshold
             )
             if area_debug is not None:
                 return {"mode": "correction_preview", "area_correction": area_debug}
@@ -240,7 +243,10 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             target for target in targets
             if target.kind != "area" or "light" in target.domains
         ]
-        correction = evaluate(user_input.text, legacy_targets, enabled, threshold)
+        correction = evaluate(
+            user_input.text, legacy_targets, enabled, name_threshold,
+            area_threshold=area_threshold,
+        )
         preview = "not_attempted"
         if correction.candidate is not None:
             preview = "unavailable"
@@ -259,6 +265,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         diagnostics: dict[str, object] = {
             "mode": "correction_preview",
             "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
+            "action_threshold": similarity_score(options, ACTION_THRESHOLD),
             "intent_preview": preview,
             **correction.details,
         }

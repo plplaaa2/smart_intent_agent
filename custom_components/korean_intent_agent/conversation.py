@@ -1,6 +1,8 @@
 """Delegate Assist requests to the built-in agent. Related files: __init__.py, config_flow.py."""
 
 from dataclasses import replace
+from functools import partial
+import re
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation.default_agent import DefaultAgent
@@ -26,6 +28,9 @@ from .settings import (
     SWITCH_DEFAULTS,
     THRESHOLD,
 )
+
+# Normalize only explicit on/off endings. Related files: settings.py, correction.py.
+_SPACED_POWER_ENDING = re.compile(r"(?<=\s)(켜|꺼)[ \t]+줘(?=\s*$)")
 
 
 async def async_setup_entry(
@@ -60,9 +65,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         chat_log: conversation.ChatLog,
     ) -> conversation.ConversationResult:
         """Reuse the active conversation when delegating the original text."""
-        result = await conversation.async_converse(
+        converse = partial(
+            conversation.async_converse,
             self.hass,
-            text=user_input.text,
             conversation_id=chat_log.conversation_id,
             context=user_input.context,
             language=user_input.language,
@@ -70,6 +75,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             satellite_id=user_input.satellite_id,
             extra_system_prompt=user_input.extra_system_prompt,
         )
+        result = await converse(text=user_input.text)
         error_code = result.response.error_code
         if error_code not in (
             intent.IntentResponseErrorCode.NO_INTENT_MATCH,
@@ -77,15 +83,35 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         ):
             return result
 
+        spacing_debug: dict[str, object] = {}
+        local_text = user_input.text
+        if (
+            error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
+            and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+        ):
+            local_text = _SPACED_POWER_ENDING.sub(r"\1줘", local_text)
+            if local_text != user_input.text:
+                result = await converse(text=local_text)
+                error_code = result.response.error_code
+                spacing_debug["spacing_retry"] = {
+                    "corrected_text": local_text,
+                    "response_type": result.response.response_type.value,
+                    "error_code": error_code.value if error_code is not None else None,
+                }
+                self._add_correction_debug(result.response, spacing_debug)
+                if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+                    return result
+
         local_input = replace(
             user_input,
+            text=local_text,
             agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
         default_agent = conversation.async_get_agent(self.hass)
         correction_debug = await self._async_check_correction(local_input, default_agent)
         if correction_debug is not None:
-            self._add_correction_debug(result.response, correction_debug)
+            self._add_correction_debug(result.response, {**correction_debug, **spacing_debug})
             if correction_debug["keep_local"]:
                 return result
         if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
@@ -114,17 +140,13 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "reason": "general_question_without_local_intent",
             },
         )
-        return await conversation.async_converse(
-            self.hass,
+        result = await converse(
             text=user_input.text,
-            conversation_id=chat_log.conversation_id,
-            context=user_input.context,
-            language=user_input.language,
             agent_id=selected,
-            device_id=user_input.device_id,
-            satellite_id=user_input.satellite_id,
-            extra_system_prompt=user_input.extra_system_prompt,
         )
+        if spacing_debug:
+            self._add_correction_debug(result.response, spacing_debug)
+        return result
 
     # Preview the candidate without executing it. Related files: correction.py, settings.py.
     async def _async_check_correction(

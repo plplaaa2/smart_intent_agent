@@ -8,3 +8,4 @@
 {"date":"2026-11-28","dev_version":"dev-0008","summary":"Preview STT correction candidates before LLM fallback and allow control-enabled fallback agents."}
 {"date":"2026-11-28","dev_version":"dev-0009","summary":"Resolve computed Assist aliases and ignore non-text labels during correction."}
 {"date":"2026-11-28","dev_version":"dev-0010","summary":"Expose correction diagnostics in Assist intent response extra_data."}
+{"date":"2026-11-28","dev_version":"dev-0011","summary":"Retry spaced Korean on/off endings locally and show the corrected text and result in Assist debug."}

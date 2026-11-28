@@ -372,6 +372,26 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             correction = name_slot_candidate(
                 user_input.text, unmatched_query["name"], targets, name_threshold
             )
+        elif (
+            (original_query or {}).get("intent", {}).get("name") == "HassTurnOn"
+            and set(unmatched_query) == {"name"}
+            and isinstance(unmatched_query["name"], str)
+            and (original_query or {}).get("sentence_template")
+            in {
+                "{name} [장면|모드] [활성화|<turn>] [켜|작동|켜줘|켜줄래]",
+                "{area}에서 {name} 장면 켜줘",
+                "{area} {name} 장면으로 바꿔줘",
+                "{name} 장면을 {area}에서 켜줘",
+            }
+        ):
+            # Rank only scene entities for explicit scene requests. Related file: correction.py.
+            scenes = [
+                target for target in targets
+                if target.kind == "name" and target.identity.startswith("scene.")
+            ]
+            correction = name_slot_candidate(
+                user_input.text, unmatched_query["name"], scenes, name_threshold
+            )
         else:
             correction = evaluate(
                 user_input.text, legacy_targets, enabled, name_threshold,

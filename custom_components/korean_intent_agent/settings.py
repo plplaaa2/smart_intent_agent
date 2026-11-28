@@ -18,6 +18,7 @@ FALLBACK_AGENT = "fallback_agent"
 LLM_FIRST = "llm_first"
 LLM_FIRST_QUERIES = "llm_first_queries"
 WEATHER_QUERY = "weather"
+HISTORY_QUERY = "history"
 SCORE_CHOICES = tuple(range(70, 96, 5))
 DEFAULT_SCORE = 90
 

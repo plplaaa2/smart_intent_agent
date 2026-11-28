@@ -1,10 +1,48 @@
-# korean-intent-agent
+# Korea Smart Intent Agent for Home Assistant
 
-Assist에서 선택하는 한국어 Conversation Agent. 공통 패키지의 명령·슬롯 데이터를 사용하고 HA Intent 및 기존 LLM Agent에 연결한다.
+[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
+![version](https://img.shields.io/badge/version-v0.1.0-blue.svg?style=for-the-badge)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Me-F16061?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/plplaaa2)
 
-한국어 의도 문장과 슬롯 데이터의 기준은 [plplaaa2/intents의 dev 브랜치](https://github.com/plplaaa2/intents/tree/dev)다. 에이전트에서 이 데이터를 불러오는 방식은 구현 단계에서 정한다.
+한국어 음성 인식 결과를 보정하고 Home Assistant의 로컬 Intent와 기존 LLM 에이전트에 연결하는 Assist 대화 에이전트입니다.
+
+한국어 Intent 문장 데이터의 개발 기준은 [plplaaa2/intents의 dev 브랜치](https://github.com/plplaaa2/intents/tree/dev)입니다. 현재 에이전트는 HA에 설치된 기본 Intent 데이터를 사용합니다.
 
 버전 0.1.0은 한국어 요청을 Home Assistant 기본 로컬 에이전트에 위임한다. 설치와 문제 보고는 [GitHub 저장소](https://github.com/plplaaa2/smart_intent_agent)를 이용한다. 통합은 로컬에서 동작하며, 선택한 LLM 에이전트에 따라 요청이 외부로 전달될 수 있다.
+
+## 기능
+
+- 한국어 STT 결과의 동작 표현과 기기 이름 띄어쓰기 보정
+- 노출된 이름·별칭과 유사도를 비교한 기기 제어 및 상태 조회
+- 명시적인 장면 실행 요청의 이름 보정
+- 영역 이름 보정 후보와 HA Intent 미리보기
+- 로컬 Intent 미매칭 시 선택한 LLM 에이전트로 전달
+- 날씨 조회의 LLM 우선 처리와 실패 시 로컬 폴백
+- Assist 상세 디버그에서 보정 단계와 결과 확인
+
+영역 이름 유사도 보정은 현재 미리보기까지 지원합니다. 동작 유사도 설정은 추후 기능을 위해 저장됩니다.
+
+## 설치
+
+### HACS
+
+[![HACS에서 저장소 열기](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=plplaaa2&repository=smart_intent_agent)
+
+HACS에서 이 저장소를 사용자 지정 통합 저장소로 추가하고 **Korea Smart Intent Agent**를 설치한 뒤 Home Assistant를 재시작합니다. 개발 버전을 사용할 때는 HACS에서 `dev` 브랜치를 선택합니다.
+
+### 수동 설치
+
+`custom_components/smart_intent_agent` 폴더 전체를 Home Assistant의 `config/custom_components/`에 복사하고 재시작합니다.
+
+## 설정
+
+1. **설정 → 기기 및 서비스 → 통합 추가**를 엽니다.
+2. **Korea Smart Intent Agent**를 검색하여 추가합니다.
+3. 통합의 **구성**에서 보정 기능, 유사도와 LLM 폴백을 설정합니다.
+4. **설정 → 음성 도우미**에서 사용할 어시스턴트의 대화 에이전트로 Korea Smart Intent Agent를 선택합니다.
+5. 제어할 기기를 Assist에 노출합니다.
+
+## 보정과 디버그
 
 ## STT 보정 후보 관찰
 
@@ -33,3 +71,9 @@ STT 자동 보정이 켜져 있고 기본 에이전트가 원문에 의도 미�
 통합 구성에서 LLM 에이전트를 선택하고 `LLM 우선 사용`과 `날씨 조회`를 켜면, `오늘 날씨 어때`와 같은 날씨 요청을 해당 에이전트에 먼저 보낸다. 이 기능을 사용할 Assist 파이프라인에서는 **명령을 로컬에서 우선 처리**를 끈다. 그래야 HA가 기본 날씨 Intent로 먼저 답하기 전에 Korea Smart Intent Agent가 요청을 받을 수 있다.
 
 LLM 에이전트를 사용할 수 없거나 호출 오류 또는 빈 답변을 확인하면 기본 로컬 에이전트에 원문을 한 번 보낸다. 별도 시간 제한은 두지 않는다. Assist 디버그의 `llm_first`와 `llm_to_local_fallback`에서 경로와 사유를 확인할 수 있다. LLM이 도구 오류를 문장으로 답하면 일반 응답으로 처리될 수 있다.
+
+## 지원
+
+문제는 [GitHub Issues](https://github.com/plplaaa2/smart_intent_agent/issues)에 Home Assistant 버전과 재현 방법을 포함해 알려주세요. 공유하는 로그에서 토큰과 개인 정보는 제거해 주세요.
+
+[Ko-fi에서 프로젝트 후원하기](https://ko-fi.com/plplaaa2)

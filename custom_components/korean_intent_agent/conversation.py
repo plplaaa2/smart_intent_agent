@@ -25,6 +25,7 @@ from .settings import (
     FALLBACK_AGENT,
     MASTER,
     NAME,
+    SPACING,
     SWITCH_DEFAULTS,
     THRESHOLD,
 )
@@ -90,6 +91,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         if (
             error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
             and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+            and self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING])
         ):
             local_text = _SPACED_ACTION_ENDING.sub(r"\1\2", local_text)
             if local_text != user_input.text:

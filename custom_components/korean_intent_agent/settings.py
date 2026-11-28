@@ -11,13 +11,15 @@ MASTER = "correction_enabled"
 AREA = "area_correction"
 NAME = "name_correction"
 ACTION = "action_correction"
+SPACING = "spacing_correction"
 THRESHOLD = "minimum_similarity"
 FALLBACK_AGENT = "fallback_agent"
 MIN_SCORE = 80
 MAX_SCORE = 95
 DEFAULT_SCORE = 90
 
-SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, ACTION: False}
+# Keep spacing retries enabled for existing entries. Related files: switch.py, conversation.py.
+SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, ACTION: False, SPACING: True}
 
 
 class CorrectionSettingEntity(Entity):

@@ -52,6 +52,8 @@ class Target:
     kind: str
     identity: str
     labels: tuple[str, ...]
+    domains: frozenset[str] = frozenset()
+    has_temperature: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,45 @@ class Correction:
 
     details: dict[str, str | int]
     candidate: str | None = None
+
+
+# Rank only the area span identified by HA. Related file: conversation.py.
+def area_candidate(
+    text: str, unmatched: str, targets: list[Target], threshold: int, *, query: bool
+) -> tuple[Correction, Target | None]:
+    """Return a single area replacement and the ranking diagnostics."""
+    spans = list(re.finditer(re.escape(unmatched.strip()), text, re.IGNORECASE))
+    if not unmatched.strip() or len(spans) != 1:
+        return Correction({"reason": "area_span_unclear"}), None
+    normalized = _normalized(unmatched)
+    ranked = []
+    for target in targets:
+        labels = [label for label in target.labels if isinstance(label, str) and label.strip()]
+        if labels:
+            score = max(_score(normalized, _normalized(label)) for label in labels)
+            ranked.append((score, target))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    top = ranked[0][0] if ranked else 0
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0
+    minimum = 70 if query else threshold
+    eligible = sum(score >= minimum for score, _ in ranked)
+    details = {
+        "kind": "area",
+        "top": top,
+        "runner_up": runner_up,
+        "threshold": minimum,
+        "eligible_count": eligible,
+    }
+    if not eligible:
+        return Correction({**details, "reason": "below_threshold" if ranked else "no_candidates"}), None
+    if (query and eligible != 1) or (not query and top - runner_up < _MIN_GAP):
+        return Correction({**details, "reason": "ambiguous_target"}), None
+    if top == 100:
+        return Correction({**details, "reason": "exact_target"}), None
+    target = ranked[0][1]
+    start, end = spans[0].span()
+    candidate = text[:start] + target.labels[0] + text[end:]
+    return Correction({**details, "reason": "eligible"}, candidate), target
 
 
 def _normalized(text: str) -> str:

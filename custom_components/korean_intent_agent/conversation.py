@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry, device_registry, entity_registry, intent
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .correction import Target, evaluate, spacing_candidate
+from .correction import Target, area_candidate, evaluate, spacing_candidate
 from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
@@ -28,6 +28,17 @@ from .settings import (
     SWITCH_DEFAULTS,
     THRESHOLD,
 )
+# Use the lower threshold only for read-only intents. Related file: correction.py.
+_AREA_QUERIES = {"HassClimateGetTemperature", "HassGetState", "HassTimerStatus"}
+_AREA_DOMAINS = {
+    "HassClimateSetTemperature": "climate",
+    "HassFanSetSpeed": "fan",
+    "HassLightSet": "light",
+    "HassSetPosition": "cover",
+    "HassSetVolume": "media_player",
+    "HassSetVolumeRelative": "media_player",
+}
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -174,7 +185,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         user_input: conversation.ConversationInput,
         default_agent: conversation.ConversationEntity | conversation.AbstractConversationAgent | None,
     ) -> dict[str, object] | None:
-        """Return correction diagnostics and whether the result stays local."""
+        """Return diagnostics without executing fuzzy corrections."""
         options = self.entry.options
         if not options.get(MASTER, SWITCH_DEFAULTS[MASTER]):
             return None
@@ -185,7 +196,18 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             if options.get(key, SWITCH_DEFAULTS[key])
         }
         threshold = options.get(THRESHOLD, DEFAULT_SCORE)
-        correction = evaluate(user_input.text, self._correction_targets(), enabled, threshold)
+        targets = self._correction_targets()
+        if "area" in enabled and isinstance(default_agent, DefaultAgent):
+            area_debug = await self._async_preview_area(
+                user_input, default_agent, targets, threshold
+            )
+            if area_debug is not None:
+                return {"mode": "correction_preview", "area_correction": area_debug}
+        legacy_targets = [
+            target for target in targets
+            if target.kind != "area" or "light" in target.domains
+        ]
+        correction = evaluate(user_input.text, legacy_targets, enabled, threshold)
         preview = "not_attempted"
         if correction.candidate is not None:
             preview = "unavailable"
@@ -216,6 +238,66 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         )
         return diagnostics
 
+    # Preview one area replacement and preserve all other slots. Related file: correction.py.
+    async def _async_preview_area(
+        self,
+        user_input: conversation.ConversationInput,
+        agent: DefaultAgent,
+        targets: list[Target],
+        threshold: int,
+    ) -> dict[str, object] | None:
+        """Check the area slot that HA could not resolve."""
+        recognize = getattr(agent, "async_debug_recognize", None)
+        if recognize is None:
+            return None
+        original = await recognize(user_input)
+        if not original:
+            return None
+        unmatched = original.get("unmatched_slots", {})
+        intent_name = original.get("intent", {}).get("name")
+        if "area" not in unmatched or not intent_name:
+            return None
+        if set(unmatched) != {"area"} or not isinstance(unmatched["area"], str):
+            return {"reason": "other_unresolved_slots"}
+        slots = original.get("slots", {})
+        domain = slots.get("domain") or _AREA_DOMAINS.get(intent_name)
+        if intent_name.startswith("HassMedia"):
+            domain = domain or "media_player"
+        domain_filter = {domain} if isinstance(domain, str) else set(domain or ())
+        eligible = [
+            target for target in targets
+            if target.kind == "area"
+            and (not domain_filter or domain_filter & target.domains)
+            and (intent_name != "HassClimateGetTemperature" or target.has_temperature)
+        ]
+        correction, area = area_candidate(
+            user_input.text, unmatched["area"], eligible, threshold,
+            query=intent_name in _AREA_QUERIES,
+        )
+        diagnostics: dict[str, object] = {**correction.details, "intent": intent_name}
+        if correction.candidate is None or area is None:
+            return diagnostics
+        diagnostics["corrected_text"] = correction.candidate
+        confirmed = await recognize(replace(user_input, text=correction.candidate))
+        confirmed_slots = confirmed.get("slots", {}) if confirmed else {}
+        original_values = {
+            key: slot["value"] for key, slot in original.get("details", {}).items()
+            if key != "area"
+        }
+        confirmed_values = {
+            key: slot["value"] for key, slot in (confirmed or {}).get("details", {}).items()
+            if key != "area"
+        }
+        matches = (
+            confirmed
+            and confirmed.get("match")
+            and confirmed.get("intent", {}).get("name") == intent_name
+            and confirmed_slots.get("area") == area.labels[0]
+            and confirmed_values == original_values
+        )
+        diagnostics["intent_preview"] = "matched" if matches else "unverified"
+        return diagnostics
+
     @staticmethod
     def _add_correction_debug(
         response: intent.IntentResponse, diagnostics: dict[str, object]
@@ -236,12 +318,13 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
     @callback
     def _correction_targets(self) -> list[Target]:
-        """Collect active Assist names and areas that contain exposed lights."""
+        """Collect exposed names and capabilities of registered areas."""
         entities = entity_registry.async_get(self.hass)
         devices = device_registry.async_get(self.hass)
         areas = area_registry.async_get(self.hass)
         targets: list[Target] = []
-        light_areas: set[str] = set()
+        area_domains: dict[str, set[str]] = {}
+        temperature_areas: set[str] = set()
         for state in self.hass.states.async_all():
             entry = entities.async_get(state.entity_id)
             if entry and entry.config_entry_id == self.entry.entry_id:
@@ -251,15 +334,22 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             # Resolve computed aliases before ranking. Related file: correction.py.
             aliases = entity_registry.async_get_entity_aliases(self.hass, entry) if entry else ()
             targets.append(Target("name", state.entity_id, (state.name, *aliases)))
-            if state.domain != "light":
-                continue
             area_id = entry.area_id if entry else None
             if not area_id and entry and entry.device_id:
                 device = devices.async_get(entry.device_id)
                 area_id = device.area_id if device else None
             if area_id:
-                light_areas.add(area_id)
-        for area_id in light_areas:
-            if area := areas.async_get_area(area_id):
-                targets.append(Target("area", area_id, (area.name, *area.aliases)))
+                area_domains.setdefault(area_id, set()).add(state.domain)
+                if state.domain == "climate" or (
+                    state.domain == "sensor" and state.attributes.get("device_class") == "temperature"
+                ):
+                    temperature_areas.add(area_id)
+        for area in areas.async_list_areas():
+            targets.append(Target(
+                "area",
+                area.id,
+                (area.name, *area.aliases),
+                frozenset(area_domains.get(area.id, ())),
+                area.id in temperature_areas,
+            ))
         return targets

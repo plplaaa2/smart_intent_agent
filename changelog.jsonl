@@ -12,3 +12,4 @@
 {"date":"2026-11-28","dev_version":"dev-0012","summary":"Extend spacing retries to open, close, and play commands and polite endings."}
 {"date":"2026-11-28","dev_version":"dev-0013","summary":"Delegate any final local intent miss to the configured available fallback agent."}
 {"date":"2026-11-28","dev_version":"dev-0014","summary":"Add a persistent switch for spacing correction retries."}
+{"date":"2026-11-28","dev_version":"dev-0015","summary":"Combine entity name and action spacing in one verified local retry."}

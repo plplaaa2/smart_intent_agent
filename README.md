@@ -12,7 +12,9 @@ Assist에서 선택하는 한국어 Conversation Agent. 공통 패키지의 명�
 
 STT 자동 보정이 켜져 있고 기본 에이전트가 원문에 의도 미매칭을 반환하면, 문장 끝의 `켜`, `꺼`, `열어`, `닫아`, `틀어`와 뒤따르는 `줘` 또는 `주세요`를 붙여 써서 기본 에이전트에 한 번 재시도한다. 예를 들어 `창문 열어 줘`는 `창문 열어줘`가 된다. Assist 디버그의 `intent_output.response.speech.plain.extra_data.korean_intent_agent.spacing_retry`에서 보정 문구와 응답 유형, 오류 코드를 확인할 수 있다. 보정 문구에는 발화에 포함된 기기 이름이 들어갈 수 있다.
 
-공백 재시도 후에도 의도가 매칭되지 않거나 원문에서 대상 매칭 오류가 반환되면, 이름 보정 후보를 실행 없이 로컬 Intent에 대조한다. 영역은 명시적인 조명 제어 구문에 한해 비교한다. 이름 보정 판정 사유와 점수, 매칭 결과는 Assist 대화 추적의 `agent_detail`과 Intent 응답의 `speech.plain.extra_data.korean_intent_agent`에 기록한다.
+띄어쓰기 보정은 동작 표현과 기기 이름을 함께 정리한다. Assist에 노출된 이름과 별칭을 공백을 제외하고 비교해 한 기기에만 일치하면 후보 하나를 만든다. HA가 후보를 같은 동작과 해당 기기 하나로 해석한 경우에만 한 번 재시도한다. 영역 명령이나 여러 대상은 보류 사유를 `spacing_retry.reason`에 기록한다.
+
+띄어쓰기 후보를 확인하지 않은 경우에는 이름 보정 후보를 실행 없이 로컬 Intent에 대조할 수 있다. 영역은 명시적인 조명 제어 구문에 한해 비교한다. 이름 보정 판정 사유와 점수, 매칭 결과는 Assist 대화 추적의 `agent_detail`과 Intent 응답의 `speech.plain.extra_data.korean_intent_agent`에 기록한다.
 
 ## LLM 폴백
 

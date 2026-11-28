@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from functools import partial
-import re
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation.default_agent import DefaultAgent
@@ -16,7 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry, device_registry, entity_registry, intent
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .correction import Target, evaluate
+from .correction import Target, evaluate, spacing_candidate
 from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
@@ -29,12 +28,6 @@ from .settings import (
     SWITCH_DEFAULTS,
     THRESHOLD,
 )
-
-# Join explicit action endings without changing the verb. Related files: settings.py, correction.py.
-_SPACED_ACTION_ENDING = re.compile(
-    r"(?<=\s)(켜|꺼|열어|닫아|틀어)[ \t]+(줘|주세요)(?=\s*$)"
-)
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -87,21 +80,53 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             return result
 
         spacing_debug: dict[str, object] = {}
+        spacing_preview_attempted = False
         local_text = user_input.text
+        default_agent = conversation.async_get_agent(self.hass)
         if (
             error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
             and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
             and self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING])
         ):
-            local_text = _SPACED_ACTION_ENDING.sub(r"\1\2", local_text)
-            if local_text != user_input.text:
+            local_text, entity_id, expected, reason = spacing_candidate(
+                local_text, self._correction_targets()
+            )
+            retry: dict[str, object] = {"reason": reason}
+            spacing_debug["spacing_retry"] = retry
+            if reason == "candidate":
+                spacing_preview_attempted = True
+                retry["corrected_text"] = local_text
+                preview = None
+                if isinstance(default_agent, DefaultAgent):
+                    preview = await default_agent.async_debug_recognize(
+                        replace(
+                            user_input,
+                            text=local_text,
+                            agent_id=conversation.HOME_ASSISTANT_AGENT,
+                            conversation_id=chat_log.conversation_id,
+                        )
+                    )
+                if not preview or not preview.get("match"):
+                    retry["reason"] = "preview_no_match"
+                elif preview.get("intent", {}).get("name") != expected:
+                    retry["reason"] = "unexpected_intent"
+                elif (
+                    set(preview.get("slots", {})) != {"name"}
+                    or {
+                        key for key, target in preview.get("targets", {}).items()
+                        if target.get("matched") is True
+                    } != {entity_id}
+                ):
+                    retry["reason"] = "unexpected_target"
+                else:
+                    retry["reason"] = "verified_target"
+            if retry["reason"] == "verified_target":
                 result = await converse(text=local_text)
                 error_code = result.response.error_code
-                spacing_debug["spacing_retry"] = {
-                    "corrected_text": local_text,
+                retry.update({
                     "response_type": result.response.response_type.value,
                     "error_code": error_code.value if error_code is not None else None,
-                }
+                })
                 self._add_correction_debug(result.response, spacing_debug)
                 if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
                     return result
@@ -112,10 +137,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
-        default_agent = conversation.async_get_agent(self.hass)
-        correction_debug = await self._async_check_correction(local_input, default_agent)
-        if correction_debug is not None:
-            self._add_correction_debug(result.response, {**correction_debug, **spacing_debug})
+        correction_debug = None
+        if not spacing_preview_attempted:
+            correction_debug = await self._async_check_correction(local_input, default_agent)
+        if correction_debug is not None or spacing_debug:
+            self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         # Delegate only the final local intent miss. Related file: fallback.py.
         if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
             return result

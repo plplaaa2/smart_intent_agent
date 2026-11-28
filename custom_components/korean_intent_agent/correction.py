@@ -167,7 +167,7 @@ class Target:
 class Correction:
     """Keep the candidate separate from metadata sent to Assist traces."""
 
-    details: dict[str, str | int]
+    details: dict[str, object]
     candidate: str | None = None
 
 
@@ -193,6 +193,12 @@ def area_candidate(
     eligible = sum(score >= minimum for score, _ in ranked)
     details = {
         "kind": "area",
+        "input": unmatched,
+        "candidates": [
+            {"name": target.labels[0], "score": score}
+            for score, target in ranked[:3]
+        ],
+        "candidate_count": len(ranked),
         "top": top,
         "runner_up": runner_up,
         "threshold": minimum,
@@ -255,6 +261,7 @@ def evaluate(
         target_text = light["area"]
         end = start + light.end("area")
         kind_filter = "area"
+    input_text = target_text
     target_text = _normalized(target_text)
 
     scores: dict[tuple[str, str], tuple[int, str]] = {}
@@ -294,6 +301,11 @@ def evaluate(
         "reason": reason,
         "kind": kind,
         "candidates": len(ranked),
+        "input": input_text,
+        "top_candidates": [
+            {"name": candidate_label, "score": score}
+            for _, (score, candidate_label) in ranked[:3]
+        ],
         "top": top,
         "runner_up": runner_up,
         "threshold": threshold,

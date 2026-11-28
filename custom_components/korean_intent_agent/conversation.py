@@ -93,6 +93,38 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             satellite_id=user_input.satellite_id,
             extra_system_prompt=user_input.extra_system_prompt,
         )
+        # Keep ordered request diagnostics in Assist response data. Related file: correction.py.
+        steps: list[dict[str, object]] = []
+
+        async def traced_converse(*, text: str, agent_id: str | None = None):
+            stage = "llm" if agent_id else ("local_original" if not steps else "local_retry")
+            try:
+                outcome = await converse(text=text, agent_id=agent_id)
+            except Exception as err:
+                steps.append({"stage": stage, "input": text, "exception": type(err).__name__})
+                raise
+            data = outcome.response.as_dict()
+            steps.append({
+                "stage": stage,
+                "input": text,
+                "response_type": data.get("response_type"),
+                "data": data.get("data", {}),
+            })
+            return outcome
+
+        def finish(outcome: conversation.ConversationResult, route: str):
+            data = outcome.response.as_dict()
+            steps.append({
+                "stage": "final",
+                "route": route,
+                "response_type": data.get("response_type"),
+                "data": data.get("data", {}),
+            })
+            self._add_correction_debug(
+                outcome.response, {"original_text": user_input.text, "steps": steps}
+            )
+            return outcome
+
         # Finish weather routing here to avoid a second LLM call. Related file: fallback.py.
         options = self.entry.options
         if (
@@ -104,7 +136,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             reason = "agent_unavailable"
             if selected and selected in async_fallback_agents(self.hass, self.entry.entry_id):
                 try:
-                    llm_result = await converse(text=user_input.text, agent_id=selected)
+                    llm_result = await traced_converse(text=user_input.text, agent_id=selected)
                 except TimeoutError:
                     reason = "api_timeout"
                 except Exception:
@@ -117,19 +149,20 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                         reason = "empty_response"
                     else:
                         self._add_correction_debug(llm_result.response, {"llm_first": WEATHER_QUERY})
-                        return llm_result
-            result = await converse(text=user_input.text)
+                        return finish(llm_result, "llm_first")
+            steps.append({"stage": "llm_to_local_fallback", "reason": reason})
+            result = await traced_converse(text=user_input.text)
             self._add_correction_debug(
                 result.response, {"llm_first": WEATHER_QUERY, "llm_to_local_fallback": reason}
             )
-            return result
-        result = await converse(text=user_input.text)
+            return finish(result, "local_fallback")
+        result = await traced_converse(text=user_input.text)
         error_code = result.response.error_code
         if error_code not in (
             intent.IntentResponseErrorCode.NO_INTENT_MATCH,
             intent.IntentResponseErrorCode.NO_VALID_TARGETS,
         ):
-            return result
+            return finish(result, "local")
 
         spacing_debug: dict[str, object] = {}
         # Only an executed retry consumes the retry budget. Related file: correction.py.
@@ -166,6 +199,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "initial_error_code": error_code.value,
             }
             spacing_debug["spacing_retry"] = retry
+            steps.append({"stage": "spacing", **retry})
             if reason == "candidate":
                 retry["corrected_text"] = local_text
                 preview = None
@@ -178,6 +212,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                             conversation_id=chat_log.conversation_id,
                         )
                     )
+                steps.append({"stage": "intent_preview", "input": local_text, "result": preview})
                 if not preview or not preview.get("match"):
                     retry["reason"] = "preview_no_match"
                 elif preview.get("intent", {}).get("name") != expected:
@@ -208,7 +243,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     retry["reason"] = "verified_target"
             if retry["reason"] in {"verified_target", "verified_template"}:
                 spacing_retried = True
-                retry_result = await converse(text=local_text)
+                steps.append({"stage": "spacing_decision", **retry})
+                retry_result = await traced_converse(text=local_text)
                 error_code = retry_result.response.error_code
                 retry.update({
                     "response_type": retry_result.response.response_type.value,
@@ -218,11 +254,14 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 if target_miss and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
                     retry["returned_original"] = True
                     self._add_correction_debug(result.response, spacing_debug)
-                    return result
+                    return finish(result, "local_original_error")
                 result = retry_result
                 self._add_correction_debug(result.response, spacing_debug)
                 if target_miss or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-                    return result
+                    return finish(result, "local_retry")
+
+            if retry["reason"] not in {"verified_target", "verified_template"}:
+                steps.append({"stage": "spacing_decision", **retry})
 
         local_input = replace(
             user_input,
@@ -235,15 +274,17 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             correction_debug = await self._async_check_correction(
                 local_input, default_agent, allow_name=target_miss
             )
+            steps.append({"stage": "similarity", "result": correction_debug})
         if correction_debug is not None or spacing_debug:
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         # Delegate only the final local intent miss. Related file: fallback.py.
         if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-            return result
+            return finish(result, "local")
 
         selected = self.entry.options.get(FALLBACK_AGENT)
         if not selected or selected not in async_fallback_agents(self.hass, self.entry.entry_id):
-            return result
+            steps.append({"stage": "llm_fallback", "reason": "agent_unavailable"})
+            return finish(result, "local")
 
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
@@ -253,7 +294,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "reason": "no_intent_match",
             },
         )
-        result = await converse(
+        steps.append({"stage": "llm_fallback", "reason": "no_intent_match"})
+        result = await traced_converse(
             text=user_input.text,
             agent_id=selected,
         )
@@ -261,7 +303,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             result.response,
             {**(correction_debug or {}), **spacing_debug, "llm_fallback": "no_intent_match"},
         )
-        return result
+        return finish(result, "llm_fallback")
 
     # Preview the candidate without executing it. Related files: correction.py, settings.py.
     async def _async_check_correction(
@@ -299,17 +341,18 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             area_threshold=area_threshold,
         )
         preview = "not_attempted"
+        preview_details = None
         if correction.candidate is not None:
             preview = "unavailable"
             if isinstance(default_agent, DefaultAgent):
                 # Do not turn missing language data into a verified intent miss.
                 if await default_agent.async_get_or_load_intents(user_input.language) is not None:
-                    recognized = await default_agent.async_recognize_intent(
+                    preview_details = await default_agent.async_debug_recognize(
                         replace(user_input, text=correction.candidate)
                     )
-                    if recognized is None:
+                    if preview_details is None:
                         preview = "no_match"
-                    elif recognized.unmatched_entities:
+                    elif not preview_details.get("match"):
                         preview = "unresolved_target"
                     else:
                         preview = "matched"
@@ -318,6 +361,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
             "action_threshold": similarity_score(options, ACTION_THRESHOLD),
             "intent_preview": preview,
+            "corrected_text": correction.candidate,
+            "preview_details": preview_details,
             **correction.details,
         }
         async_conversation_trace_append(
@@ -370,6 +415,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             return diagnostics
         diagnostics["corrected_text"] = correction.candidate
         confirmed = await recognize(replace(user_input, text=correction.candidate))
+        diagnostics["original_preview"] = original
+        diagnostics["candidate_preview"] = confirmed
         confirmed_slots = confirmed.get("slots", {}) if confirmed else {}
         original_values = {
             key: slot["value"] for key, slot in original.get("details", {}).items()
@@ -400,6 +447,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         existing = plain_speech.get("extra_data")
         correction_data = {"korean_intent_agent": diagnostics}
         if isinstance(existing, dict):
+            current = existing.get("korean_intent_agent")
+            if isinstance(current, dict):
+                correction_data["korean_intent_agent"] = {**current, **diagnostics}
             extra_data = {**existing, **correction_data}
         elif existing is None:
             extra_data = correction_data

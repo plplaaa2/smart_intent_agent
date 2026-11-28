@@ -18,3 +18,4 @@
 {"date":"2026-11-28","dev_version":"dev-0018","summary":"Move correction controls to the options flow and split similarity thresholds into 5-point choices from 70 to 95."}
 {"date":"2026-11-28","dev_version":"dev-0019","summary":"Add opt-in LLM-first weather queries with one local fallback on a failed or empty reply."}
 {"date":"2026-11-28","dev_version":"dev-0020","summary":"Discover Assist Weather and Assist History providers and route opted-in lookups through a single local fallback."}
+{"date":"2026-11-28","dev_version":"dev-0021","summary":"Restore weather-only LLM priority and retain existing weather selections."}

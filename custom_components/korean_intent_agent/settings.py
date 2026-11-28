@@ -18,12 +18,21 @@ FALLBACK_AGENT = "fallback_agent"
 LLM_FIRST = "llm_first"
 LLM_FIRST_QUERIES = "llm_first_queries"
 WEATHER_QUERY = "weather"
-HISTORY_QUERY = "history"
 SCORE_CHOICES = tuple(range(70, 96, 5))
 DEFAULT_SCORE = 90
 
 # Keep spacing retries enabled for existing entries. Related files: config_flow.py, conversation.py.
 SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, ACTION: False, SPACING: True}
+
+
+# Read old and new weather options. Related files: config_flow.py, conversation.py.
+def weather_priority_selected(options: Mapping[str, object]) -> bool:
+    """Keep weather enabled for entries that selected an Assist Weather provider."""
+    selected = options.get(LLM_FIRST_QUERIES)
+    return isinstance(selected, (list, tuple)) and any(
+        isinstance(item, str) and (item == WEATHER_QUERY or item.startswith("assist_weather_"))
+        for item in selected
+    )
 
 
 # Migrate the shared score on read. Related files: config_flow.py, conversation.py.

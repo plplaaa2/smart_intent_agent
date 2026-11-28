@@ -15,7 +15,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
-from .fallback import async_fallback_agents, async_query_providers
+from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
     ACTION_THRESHOLD,
@@ -31,7 +31,9 @@ from .settings import (
     SCORE_CHOICES,
     SPACING,
     SWITCH_DEFAULTS,
+    WEATHER_QUERY,
     similarity_score,
+    weather_priority_selected,
 )
 
 DISABLED = "disabled"
@@ -107,14 +109,6 @@ class FallbackOptionsFlow(OptionsFlow):
         if saved and saved not in agents:
             choices.append({"value": saved, "label": f"{saved} (현재 사용할 수 없음)"})
         score_choices = [{"value": str(score), "label": f"{score}%"} for score in SCORE_CHOICES]
-        # Keep saved providers visible during temporary outages. Related file: fallback.py.
-        selected_queries = options.get(LLM_FIRST_QUERIES, [])
-        query_choices = {
-            provider: label
-            for provider, (_, label) in async_query_providers(self.hass).items()
-        }
-        for provider in selected_queries:
-            query_choices.setdefault(provider, f"{provider} (현재 사용할 수 없음)")
         return self.async_show_form(
             step_id="init",
             data_schema=probatio.Schema(
@@ -144,13 +138,11 @@ class FallbackOptionsFlow(OptionsFlow):
                         _LLM_FIRST_FIELD, default=options.get(LLM_FIRST, False)
                     ): BooleanSelector(),
                     probatio.Required(
-                        _LLM_FIRST_QUERIES_FIELD, default=selected_queries
+                        _LLM_FIRST_QUERIES_FIELD,
+                        default=[WEATHER_QUERY] if weather_priority_selected(options) else [],
                     ): SelectSelector(
                         SelectSelectorConfig(
-                            options=[
-                                {"value": provider, "label": label}
-                                for provider, label in query_choices.items()
-                            ],
+                            options=[{"value": WEATHER_QUERY, "label": "날씨 조회"}],
                             multiple=True,
                             mode=SelectSelectorMode.LIST,
                         )

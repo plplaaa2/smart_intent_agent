@@ -58,7 +58,7 @@ _LLM_FIRST_FIELD = "LLM 우선 사용"
 _LLM_FIRST_QUERIES_FIELD = "LLM 우선 조회 항목"
 
 
-class KoreanIntentConfigFlow(ConfigFlow, domain="korean_intent_agent"):
+class KoreanIntentConfigFlow(ConfigFlow, domain="smart_intent_agent"):
     """Create the local agent without credentials."""
 
     VERSION = 1

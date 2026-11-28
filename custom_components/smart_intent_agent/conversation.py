@@ -312,7 +312,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
-                "source": "korean_intent_agent",
+                "source": "smart_intent_agent",
                 "mode": "llm_fallback",
                 "reason": "no_intent_match",
             },
@@ -415,7 +415,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
-                "source": "korean_intent_agent",
+                "source": "smart_intent_agent",
                 **(diagnostics if options.get(DEBUG, False) else self._summary_debug(diagnostics)),
             },
         )
@@ -507,11 +507,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         if plain_speech is None:
             return
         existing = plain_speech.get("extra_data")
-        correction_data = {"korean_intent_agent": diagnostics}
+        correction_data = {"smart_intent_agent": diagnostics}
         if isinstance(existing, dict):
-            current = existing.get("korean_intent_agent")
+            current = existing.get("smart_intent_agent")
             if isinstance(current, dict):
-                correction_data["korean_intent_agent"] = {**current, **diagnostics}
+                correction_data["smart_intent_agent"] = {**current, **diagnostics}
             extra_data = {**existing, **correction_data}
         elif existing is None:
             extra_data = correction_data

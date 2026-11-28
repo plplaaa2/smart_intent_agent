@@ -1,5 +1,5 @@
 {
-  "domain": "korean_intent_agent",
+  "domain": "smart_intent_agent",
   "name": "Korea Smart Intent Agent",
   "codeowners": [],
   "config_flow": true,

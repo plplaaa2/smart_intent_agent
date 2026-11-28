@@ -17,7 +17,7 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .correction import Target, evaluate
-from .fallback import async_fallback_agents, is_general_question
+from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
     AREA,
@@ -114,24 +114,12 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         correction_debug = await self._async_check_correction(local_input, default_agent)
         if correction_debug is not None:
             self._add_correction_debug(result.response, {**correction_debug, **spacing_debug})
-            if correction_debug["keep_local"]:
-                return result
+        # Delegate only the final local intent miss. Related file: fallback.py.
         if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
             return result
 
         selected = self.entry.options.get(FALLBACK_AGENT)
-        if not selected or not is_general_question(user_input.text):
-            return result
-        if not isinstance(default_agent, DefaultAgent):
-            return result
-        if await default_agent.async_get_or_load_intents(user_input.language) is None:
-            return result
-        if await default_agent.async_recognize_intent(local_input) is not None:
-            return result
-        if (
-            selected != self.entry.options.get(FALLBACK_AGENT)
-            or selected not in async_fallback_agents(self.hass, self.entry.entry_id)
-        ):
+        if not selected or selected not in async_fallback_agents(self.hass, self.entry.entry_id):
             return result
 
         async_conversation_trace_append(
@@ -139,15 +127,17 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             {
                 "source": "korean_intent_agent",
                 "mode": "llm_fallback",
-                "reason": "general_question_without_local_intent",
+                "reason": "no_intent_match",
             },
         )
         result = await converse(
             text=user_input.text,
             agent_id=selected,
         )
-        if spacing_debug:
-            self._add_correction_debug(result.response, spacing_debug)
+        self._add_correction_debug(
+            result.response,
+            {**(correction_debug or {}), **spacing_debug, "llm_fallback": "no_intent_match"},
+        )
         return result
 
     # Preview the candidate without executing it. Related files: correction.py, settings.py.
@@ -183,14 +173,10 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                         preview = "unresolved_target"
                     else:
                         preview = "matched"
-        keep_local = preview in {"matched", "unresolved_target", "unavailable"} or (
-            correction.details["reason"] == "ambiguous_target"
-        )
         diagnostics: dict[str, object] = {
             "mode": "correction_preview",
             "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
             "intent_preview": preview,
-            "keep_local": keep_local,
             **correction.details,
         }
         async_conversation_trace_append(

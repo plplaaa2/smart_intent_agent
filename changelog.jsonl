@@ -10,3 +10,4 @@
 {"date":"2026-11-28","dev_version":"dev-0010","summary":"Expose correction diagnostics in Assist intent response extra_data."}
 {"date":"2026-11-28","dev_version":"dev-0011","summary":"Retry spaced Korean on/off endings locally and show the corrected text and result in Assist debug."}
 {"date":"2026-11-28","dev_version":"dev-0012","summary":"Extend spacing retries to open, close, and play commands and polite endings."}
+{"date":"2026-11-28","dev_version":"dev-0013","summary":"Delegate any final local intent miss to the configured available fallback agent."}

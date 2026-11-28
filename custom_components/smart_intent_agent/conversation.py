@@ -180,6 +180,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             and self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING])
         ):
             template_candidate = None
+            spacing_conflicts: list[dict[str, object]] = []
             entity_id = expected = None
             reason = "recognizer_unavailable"
             if target_miss:
@@ -191,7 +192,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             elif isinstance(default_agent, DefaultAgent):
                 language_intents = await default_agent.async_get_or_load_intents(user_input.language)
                 if language_intents is not None:
-                    template_candidate, reason = await self.hass.async_add_executor_job(
+                    template_candidate, reason, spacing_conflicts = await self.hass.async_add_executor_job(
                         action_spacing_candidate, user_input.text, language_intents.intents
                     )
                     if template_candidate is not None:
@@ -203,6 +204,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "initial_error_code": error_code.value,
             }
             spacing_debug["spacing_retry"] = retry
+            if spacing_conflicts and debug_enabled:
+                retry["conflicting_candidates"] = spacing_conflicts
             steps.append({"stage": "spacing", **retry})
             if reason == "candidate":
                 retry["corrected_text"] = local_text

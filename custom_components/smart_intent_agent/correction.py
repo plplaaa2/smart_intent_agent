@@ -44,11 +44,11 @@ def _use_slot_names(expression: Expression) -> Expression:
 
 def action_spacing_candidate(
     text: str, intents: Intents
-) -> tuple[ActionSpacingCandidate | None, str]:
+) -> tuple[ActionSpacingCandidate | None, str, list[dict[str, object]]]:
     """Find one correction using the loaded sentence templates."""
     text = text.strip()
     if len(text) > 100 or not re.search(r"[가-힣][ \t]+[가-힣]", text):
-        return None, "unsupported_shape"
+        return None, "unsupported_shape", []
 
     candidate = None
     shared_rules = {
@@ -84,10 +84,19 @@ def action_spacing_candidate(
                             or candidate.intent != found.intent
                             or candidate.slots != found.slots
                         ):
-                            return None, "ambiguous_action_spacing"
+                            # Record the first distinct interpretations. Related file: conversation.py.
+                            return None, "ambiguous_action_spacing", [
+                                {
+                                    "corrected_text": item.text,
+                                    "intent": item.intent,
+                                    "template": item.template,
+                                    "slots": item.slots,
+                                }
+                                for item in (candidate, found)
+                            ]
                         continue
                     candidate = found
-    return candidate, "candidate" if candidate else "no_action_spacing_match"
+    return candidate, "candidate" if candidate else "no_action_spacing_match", []
 
 
 def _match_action_spacing(text: str, sample: str) -> tuple[str, dict[str, str]] | None:

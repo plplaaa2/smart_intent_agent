@@ -20,6 +20,7 @@ from .correction import (
     action_spacing_candidate,
     area_candidate,
     evaluate,
+    exact_state_candidate,
     name_slot_candidate,
     spacing_candidate,
 )
@@ -174,6 +175,45 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         local_text = user_input.text
         target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
         default_agent = conversation.async_get_agent(self.hass)
+        # Resolve one exact state-query target before general spacing candidates.
+        # Related file: correction.py.
+        if (
+            not target_miss
+            and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+            and self.entry.options.get(NAME, SWITCH_DEFAULTS[NAME])
+            and isinstance(default_agent, DefaultAgent)
+        ):
+            candidate, entity_id, reason = exact_state_candidate(
+                user_input.text, self._correction_targets()
+            )
+            if candidate:
+                preview = await default_agent.async_debug_recognize(
+                    replace(
+                        user_input, text=candidate,
+                        agent_id=conversation.HOME_ASSISTANT_AGENT,
+                        conversation_id=chat_log.conversation_id,
+                    )
+                )
+                matched_targets = {
+                    key for key, target in (preview or {}).get("targets", {}).items()
+                    if target.get("matched") is True
+                }
+                verified = bool(
+                    preview and preview.get("match")
+                    and preview.get("intent", {}).get("name") == "HassGetState"
+                    and set(preview.get("slots", {})) == {"name"}
+                    and matched_targets == {entity_id}
+                )
+                state_debug = {
+                    "reason": "verified_target" if verified else "preview_unverified",
+                    "corrected_text": candidate,
+                }
+                steps.append({"stage": "state_query_preview", "result": preview, **state_debug})
+                if verified:
+                    retry_result = await traced_converse(text=candidate)
+                    self._add_correction_debug(retry_result.response, {"state_query": state_debug})
+                    return finish(retry_result, "local_retry")
+                steps.append({"stage": "state_query_decision", **state_debug})
         # Choose one spacing route from the original error. Related file: correction.py.
         if (
             self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])

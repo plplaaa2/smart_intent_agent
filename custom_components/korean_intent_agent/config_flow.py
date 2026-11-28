@@ -23,12 +23,15 @@ from .settings import (
     AREA_THRESHOLD,
     FALLBACK_AGENT,
     LEGACY_THRESHOLD,
+    LLM_FIRST,
+    LLM_FIRST_QUERIES,
     MASTER,
     NAME,
     NAME_THRESHOLD,
     SCORE_CHOICES,
     SPACING,
     SWITCH_DEFAULTS,
+    WEATHER_QUERY,
     similarity_score,
 )
 
@@ -48,6 +51,8 @@ _SCORE_FIELDS = {
     ACTION_THRESHOLD: "동작 표현 최소 유사도 (준비 중)",
 }
 _FALLBACK_FIELD = "LLM 폴백 에이전트"
+_LLM_FIRST_FIELD = "LLM 우선 사용"
+_LLM_FIRST_QUERIES_FIELD = "LLM 우선 조회 항목"
 
 
 class KoreanIntentConfigFlow(ConfigFlow, domain="korean_intent_agent"):
@@ -85,6 +90,8 @@ class FallbackOptionsFlow(OptionsFlow):
             if selected and (selected == DISABLED or selected == saved or selected in agents):
                 options.update({key: user_input[field] for key, field in _SWITCH_FIELDS.items()})
                 options.update({key: int(user_input[field]) for key, field in _SCORE_FIELDS.items()})
+                options[LLM_FIRST] = user_input[_LLM_FIRST_FIELD]
+                options[LLM_FIRST_QUERIES] = user_input[_LLM_FIRST_QUERIES_FIELD]
                 options.pop(LEGACY_THRESHOLD, None)
                 if selected == DISABLED:
                     options.pop(FALLBACK_AGENT, None)
@@ -125,7 +132,19 @@ class FallbackOptionsFlow(OptionsFlow):
                         _FALLBACK_FIELD, default=saved or DISABLED
                     ): SelectSelector(
                         SelectSelectorConfig(options=choices, mode=SelectSelectorMode.DROPDOWN)
-                    )
+                    ),
+                    probatio.Required(
+                        _LLM_FIRST_FIELD, default=options.get(LLM_FIRST, False)
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        _LLM_FIRST_QUERIES_FIELD, default=options.get(LLM_FIRST_QUERIES, [])
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[{"value": WEATHER_QUERY, "label": "날씨 조회"}],
+                            multiple=True,
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    ),
                 }
             ),
             errors=errors,

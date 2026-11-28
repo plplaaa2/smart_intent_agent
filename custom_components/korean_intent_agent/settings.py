@@ -15,6 +15,9 @@ AREA_THRESHOLD = "area_similarity"
 NAME_THRESHOLD = "name_similarity"
 ACTION_THRESHOLD = "action_similarity"
 FALLBACK_AGENT = "fallback_agent"
+LLM_FIRST = "llm_first"
+LLM_FIRST_QUERIES = "llm_first_queries"
+WEATHER_QUERY = "weather"
 SCORE_CHOICES = tuple(range(70, 96, 5))
 DEFAULT_SCORE = 90
 

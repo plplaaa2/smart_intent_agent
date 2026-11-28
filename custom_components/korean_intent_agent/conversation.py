@@ -23,18 +23,21 @@ from .correction import (
     evaluate,
     spacing_candidate,
 )
-from .fallback import async_fallback_agents
+from .fallback import async_fallback_agents, is_weather_query
 from .settings import (
     ACTION,
     ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
     FALLBACK_AGENT,
+    LLM_FIRST,
+    LLM_FIRST_QUERIES,
     MASTER,
     NAME,
     NAME_THRESHOLD,
     SPACING,
     SWITCH_DEFAULTS,
+    WEATHER_QUERY,
     similarity_score,
 )
 # Use the lower threshold only for read-only intents. Related file: correction.py.
@@ -91,6 +94,36 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             satellite_id=user_input.satellite_id,
             extra_system_prompt=user_input.extra_system_prompt,
         )
+        # Finish weather routing here to avoid a second LLM call. Related file: fallback.py.
+        options = self.entry.options
+        if (
+            options.get(LLM_FIRST, False)
+            and WEATHER_QUERY in options.get(LLM_FIRST_QUERIES, ())
+            and is_weather_query(user_input.text)
+        ):
+            selected = options.get(FALLBACK_AGENT)
+            reason = "agent_unavailable"
+            if selected and selected in async_fallback_agents(self.hass, self.entry.entry_id):
+                try:
+                    llm_result = await converse(text=user_input.text, agent_id=selected)
+                except TimeoutError:
+                    reason = "api_timeout"
+                except Exception:
+                    reason = "agent_error"
+                else:
+                    speech = llm_result.response.speech.get("plain", {}).get("speech")
+                    if llm_result.response.response_type == intent.IntentResponseType.ERROR:
+                        reason = "agent_error"
+                    elif not isinstance(speech, str) or not speech.strip():
+                        reason = "empty_response"
+                    else:
+                        self._add_correction_debug(llm_result.response, {"llm_first": WEATHER_QUERY})
+                        return llm_result
+            result = await converse(text=user_input.text)
+            self._add_correction_debug(
+                result.response, {"llm_first": WEATHER_QUERY, "llm_to_local_fallback": reason}
+            )
+            return result
         result = await converse(text=user_input.text)
         error_code = result.response.error_code
         if error_code not in (

@@ -29,3 +29,4 @@
 {"date":"2026-11-28","dev_version":"dev-0029","summary":"Execute a single fuzzy name correction after verifying the intent, remaining slots and entity target."}
 {"date":"2026-11-28","dev_version":"dev-0030","summary":"Restore combined name and action spacing for target-miss retries."}
 {"date":"2026-11-28","dev_version":"dev-0031","summary":"Align integration domain and diagnostic keys with the renamed smart_intent_agent directory."}
+{"date":"2026-11-28","dev_version":"dev-0032","summary":"Add required integration metadata and a local brand icon for HACS and Home Assistant."}

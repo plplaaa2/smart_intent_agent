@@ -4,7 +4,7 @@ Assist에서 선택하는 한국어 Conversation Agent. 공통 패키지의 명�
 
 한국어 의도 문장과 슬롯 데이터의 기준은 [plplaaa2/intents의 dev 브랜치](https://github.com/plplaaa2/intents/tree/dev)다. 에이전트에서 이 데이터를 불러오는 방식은 구현 단계에서 정한다.
 
-버전 0.1.0은 한국어 요청을 Home Assistant 기본 로컬 에이전트에 위임한다. HACS 배포 준비에는 문서 및 이슈 주소, 담당자 정보와 브랜드 아이콘이 필요하다. [공통 설계](../architecture.md)와 [검증 계획](../compatibility.md)을 참조한다.
+버전 0.1.0은 한국어 요청을 Home Assistant 기본 로컬 에이전트에 위임한다. 설치와 문제 보고는 [GitHub 저장소](https://github.com/plplaaa2/smart_intent_agent)를 이용한다. 통합은 로컬에서 동작하며, 선택한 LLM 에이전트에 따라 요청이 외부로 전달될 수 있다.
 
 ## STT 보정 후보 관찰
 

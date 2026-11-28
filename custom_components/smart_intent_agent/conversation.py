@@ -207,7 +207,10 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 state_debug = {
                     "reason": "verified_target" if verified else "preview_unverified",
                     "corrected_text": candidate,
+                    "preview_details": preview,
                 }
+                # Preserve the candidate through later fallback paths. Related file: correction.py.
+                spacing_debug["state_query"] = state_debug
                 steps.append({"stage": "state_query_preview", "result": preview, **state_debug})
                 if verified:
                     retry_result = await traced_converse(text=candidate)

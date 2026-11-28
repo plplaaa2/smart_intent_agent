@@ -4,8 +4,11 @@ Related files: conversation.py, settings.py.
 """
 
 from dataclasses import dataclass
+from itertools import islice
 import re
 import unicodedata
+
+from hassil import Intents, sample_expression
 
 _ACTION = re.compile(r"(?P<target>.+?)\s+(?:켜|꺼|열어|닫아)(?:\s*(?:줘|주세요))?$")
 _LIGHT = re.compile(r"(?:(?P<area>.+?)\s+)?(?:불|등|전등|조명)$")
@@ -16,6 +19,84 @@ _MIN_GAP = 5
 _SPACING_COMMAND = re.compile(
     r"(?P<name>.+?)\s+(?P<verb>켜|꺼|열어|닫아|틀어)(?:[ \t]*(?P<ending>줘|주세요))?"
 )
+
+# Relax spaces inside literal Hangul words only. Related file: conversation.py.
+_TEMPLATE_TOKEN = re.compile(r"\{[^{}]+\}|[가-힣]{2,}|\s+|.", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class ActionSpacingCandidate:
+    text: str
+    intent: str
+    template: str | None
+    slots: tuple[str, ...]
+
+
+def action_spacing_candidate(
+    text: str, intents: Intents
+) -> tuple[ActionSpacingCandidate | None, str]:
+    """Find one correction using the loaded sentence templates."""
+    text = text.strip()
+    if len(text) > 100 or not re.search(r"[가-힣][ \t]+[가-힣]", text):
+        return None, "unsupported_shape"
+
+    candidate = None
+    for intent_data in intents.intents.values():
+        for data in intent_data.data:
+            rules = {**intents.expansion_rules, **data.expansion_rules}
+            for sentence in data.sentences:
+                samples = sample_expression(
+                    sentence.expression, expansion_rules=rules, expand_lists=False
+                )
+                for sample in islice(samples, 1024):
+                    match = _match_action_spacing(text, sample)
+                    if match is None:
+                        continue
+                    corrected, slots = match
+                    found = ActionSpacingCandidate(
+                        corrected, intent_data.name, sentence.text, slots
+                    )
+                    if candidate is not None and candidate != found:
+                        if (
+                            candidate.text != found.text
+                            or candidate.intent != found.intent
+                            or candidate.slots != found.slots
+                        ):
+                            return None, "ambiguous_action_spacing"
+                        continue
+                    candidate = found
+    return candidate, "candidate" if candidate else "no_action_spacing_match"
+
+
+def _match_action_spacing(text: str, sample: str) -> tuple[str, tuple[str, ...]] | None:
+    """Capture slots verbatim and join split words in the literal template."""
+    pattern = []
+    words = []
+    slot_count = 0
+    for part in _TEMPLATE_TOKEN.findall(sample.strip()):
+        if part.startswith("{") and part.endswith("}"):
+            pattern.append(f"(?P<s{slot_count}>.+?)")
+            slot_count += 1
+        elif part.isspace():
+            pattern.append(r"\s+")
+        elif len(part) > 1:
+            word = r"[ \t]*".join(part)
+            pattern.append(f"(?P<w{len(words)}>{word})")
+            words.append(part)
+        else:
+            pattern.append(re.escape(part))
+    if not words or slot_count > 4:
+        return None
+    match = re.fullmatch("".join(pattern), text, re.IGNORECASE)
+    if match is None:
+        return None
+    corrected = text
+    for index in reversed(range(len(words))):
+        start, end = match.span(f"w{index}")
+        corrected = corrected[:start] + "".join(text[start:end].split()) + corrected[end:]
+    if corrected == text:
+        return None
+    return corrected, tuple(match[f"s{index}"].strip() for index in range(slot_count))
 
 
 def spacing_candidate(

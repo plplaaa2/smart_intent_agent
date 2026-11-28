@@ -14,3 +14,4 @@
 {"date":"2026-11-28","dev_version":"dev-0014","summary":"Add a persistent switch for spacing correction retries."}
 {"date":"2026-11-28","dev_version":"dev-0015","summary":"Combine entity name and action spacing in one verified local retry."}
 {"date":"2026-11-28","dev_version":"dev-0016","summary":"Preview corrections for unresolved area slots across intents and allow one eligible read-only area at 70 percent or higher."}
+{"date":"2026-11-28","dev_version":"dev-0017","summary":"Derive one spacing retry from loaded Korean intent templates while preserving slot text."}

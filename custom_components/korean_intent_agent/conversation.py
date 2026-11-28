@@ -1,5 +1,6 @@
 """Delegate Assist requests to the built-in agent. Related files: __init__.py, config_flow.py."""
 
+from collections import Counter
 from dataclasses import replace
 from functools import partial
 
@@ -15,7 +16,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry, device_registry, entity_registry, intent
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .correction import Target, area_candidate, evaluate, spacing_candidate
+from .correction import (
+    Target,
+    action_spacing_candidate,
+    area_candidate,
+    evaluate,
+    spacing_candidate,
+)
 from .fallback import async_fallback_agents
 from .settings import (
     ACTION,
@@ -102,6 +109,19 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             local_text, entity_id, expected, reason = spacing_candidate(
                 local_text, self._correction_targets()
             )
+            template_candidate = None
+            # Scan loaded HA templates before the single preview. Related file: correction.py.
+            if reason in {"unsupported_shape", "no_exact_name", "unchanged"} and isinstance(
+                default_agent, DefaultAgent
+            ):
+                language_intents = await default_agent.async_get_or_load_intents(user_input.language)
+                if language_intents is not None:
+                    template_candidate, reason = await self.hass.async_add_executor_job(
+                        action_spacing_candidate, user_input.text, language_intents.intents
+                    )
+                    if template_candidate is not None:
+                        local_text = template_candidate.text
+                        expected = template_candidate.intent
             retry: dict[str, object] = {"reason": reason}
             spacing_debug["spacing_retry"] = retry
             if reason == "candidate":
@@ -121,6 +141,19 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     retry["reason"] = "preview_no_match"
                 elif preview.get("intent", {}).get("name") != expected:
                     retry["reason"] = "unexpected_intent"
+                elif template_candidate is not None:
+                    slot_texts = Counter(
+                        detail["text"].strip()
+                        for detail in preview.get("details", {}).values()
+                        if isinstance(detail.get("text"), str) and detail["text"].strip()
+                    )
+                    if (
+                        preview.get("sentence_template") != template_candidate.template
+                        or slot_texts != Counter(template_candidate.slots)
+                    ):
+                        retry["reason"] = "unexpected_slots"
+                    else:
+                        retry["reason"] = "verified_template"
                 elif (
                     set(preview.get("slots", {})) != {"name"}
                     or {
@@ -131,7 +164,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     retry["reason"] = "unexpected_target"
                 else:
                     retry["reason"] = "verified_target"
-            if retry["reason"] == "verified_target":
+            if retry["reason"] in {"verified_target", "verified_template"}:
                 result = await converse(text=local_text)
                 error_code = result.response.error_code
                 retry.update({

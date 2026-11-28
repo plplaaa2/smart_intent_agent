@@ -28,6 +28,7 @@ from .settings import (
     ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
+    DEBUG,
     FALLBACK_AGENT,
     LLM_FIRST,
     MASTER,
@@ -95,6 +96,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         )
         # Keep ordered request diagnostics in Assist response data. Related file: correction.py.
         steps: list[dict[str, object]] = []
+        debug_enabled = bool(self.entry.options.get(DEBUG, False))
 
         async def traced_converse(*, text: str, agent_id: str | None = None):
             stage = "llm" if agent_id else ("local_original" if not steps else "local_retry")
@@ -120,9 +122,10 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "response_type": data.get("response_type"),
                 "data": data.get("data", {}),
             })
-            self._add_correction_debug(
-                outcome.response, {"original_text": user_input.text, "steps": steps}
-            )
+            if debug_enabled:
+                self._add_correction_debug(
+                    outcome.response, {"original_text": user_input.text, "steps": steps}
+                )
             return outcome
 
         # Finish weather routing here to avoid a second LLM call. Related file: fallback.py.
@@ -369,7 +372,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             ConversationTraceEventType.AGENT_DETAIL,
             {
                 "source": "korean_intent_agent",
-                **diagnostics,
+                **(diagnostics if options.get(DEBUG, False) else self._summary_debug(diagnostics)),
             },
         )
         return diagnostics
@@ -437,10 +440,24 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         return diagnostics
 
     @staticmethod
+    def _summary_debug(diagnostics: dict[str, object]) -> dict[str, object]:
+        """Keep numerical decisions while excluding detailed input and targets."""
+        sensitive = {
+            "original_text", "steps", "input", "corrected_text", "preview_details",
+            "original_preview", "candidate_preview", "top_candidates", "candidates",
+        }
+        return {
+            key: KoreanIntentAgent._summary_debug(value) if isinstance(value, dict) else value
+            for key, value in diagnostics.items()
+            if key not in sensitive or (key == "candidates" and isinstance(value, int))
+        }
+
     def _add_correction_debug(
-        response: intent.IntentResponse, diagnostics: dict[str, object]
+        self, response: intent.IntentResponse, diagnostics: dict[str, object]
     ) -> None:
         """Expose correction diagnostics in the Assist intent output."""
+        if not self.entry.options.get(DEBUG, False):
+            diagnostics = self._summary_debug(diagnostics)
         plain_speech = response.speech.get("plain")
         if plain_speech is None:
             return

@@ -21,6 +21,7 @@ from .settings import (
     ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
+    DEBUG,
     FALLBACK_AGENT,
     LEGACY_THRESHOLD,
     LLM_FIRST,
@@ -52,6 +53,7 @@ _SCORE_FIELDS = {
     ACTION_THRESHOLD: "동작 표현 최소 유사도 (준비 중)",
 }
 _FALLBACK_FIELD = "LLM 폴백 에이전트"
+_DEBUG_FIELD = "상세 디버그"
 _LLM_FIRST_FIELD = "LLM 우선 사용"
 _LLM_FIRST_QUERIES_FIELD = "LLM 우선 조회 항목"
 
@@ -93,6 +95,7 @@ class FallbackOptionsFlow(OptionsFlow):
                 options.update({key: int(user_input[field]) for key, field in _SCORE_FIELDS.items()})
                 options[LLM_FIRST] = user_input[_LLM_FIRST_FIELD]
                 options[LLM_FIRST_QUERIES] = user_input[_LLM_FIRST_QUERIES_FIELD]
+                options[DEBUG] = user_input[_DEBUG_FIELD]
                 options.pop(LEGACY_THRESHOLD, None)
                 if selected == DISABLED:
                     options.pop(FALLBACK_AGENT, None)
@@ -136,6 +139,9 @@ class FallbackOptionsFlow(OptionsFlow):
                     ),
                     probatio.Required(
                         _LLM_FIRST_FIELD, default=options.get(LLM_FIRST, False)
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        _DEBUG_FIELD, default=options.get(DEBUG, False)
                     ): BooleanSelector(),
                     probatio.Required(
                         _LLM_FIRST_QUERIES_FIELD,

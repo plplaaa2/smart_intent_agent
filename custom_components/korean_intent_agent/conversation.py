@@ -278,6 +278,26 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 local_input, default_agent, allow_name=target_miss
             )
             steps.append({"stage": "similarity", "result": correction_debug})
+        # Execute a verified single-entity correction once. Related file: correction.py.
+        if correction_debug and correction_debug.get("verified_entity"):
+            corrected = correction_debug.get("corrected_text")
+            if isinstance(corrected, str):
+                retry_result = await traced_converse(text=corrected)
+                retry_error = retry_result.response.error_code
+                steps.append({
+                    "stage": "similarity_retry",
+                    "error_code": retry_error.value if retry_error else None,
+                })
+                if target_miss and retry_error == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+                    correction_debug["returned_original"] = True
+                    self._add_correction_debug(
+                        result.response, {**correction_debug, **spacing_debug}
+                    )
+                    return finish(result, "local_original_error")
+                self._add_correction_debug(
+                    retry_result.response, {**correction_debug, **spacing_debug}
+                )
+                return finish(retry_result, "local_retry")
         if correction_debug is not None or spacing_debug:
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         # Delegate only the final local intent miss. Related file: fallback.py.
@@ -368,6 +388,30 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             "preview_details": preview_details,
             **correction.details,
         }
+        # Verify entity identity, intent and all slots before executing. Related file: correction.py.
+        if correction.candidate is not None and correction.details.get("kind") == "name":
+            original = await default_agent.async_debug_recognize(user_input) if isinstance(
+                default_agent, DefaultAgent
+            ) else None
+            expected_id = correction.details.get("candidate_entity_id")
+            expected_name = (preview_details or {}).get("intent", {}).get("name")
+            original_name = (original or {}).get("intent", {}).get("name")
+            matched_targets = {
+                key for key, item in (preview_details or {}).get("targets", {}).items()
+                if item.get("matched") is True
+            }
+            original_unmatched = (original or {}).get("unmatched_slots", {})
+            original_slots = (original or {}).get("slots", {})
+            candidate_slots = (preview_details or {}).get("slots", {})
+            diagnostics["verified_entity"] = bool(
+                preview_details and preview_details.get("match")
+                and expected_id and matched_targets == {expected_id}
+                and original_name and expected_name == original_name
+                and set(original_unmatched) == {"name"}
+                and {key: value for key, value in original_slots.items() if key != "name"}
+                == {key: value for key, value in candidate_slots.items() if key != "name"}
+                and set(candidate_slots) == set(original_slots) | {"name"}
+            )
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
@@ -445,6 +489,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         sensitive = {
             "original_text", "steps", "input", "corrected_text", "preview_details",
             "original_preview", "candidate_preview", "top_candidates", "candidates",
+            "candidate_entity_id",
         }
         return {
             key: KoreanIntentAgent._summary_debug(value) if isinstance(value, dict) else value

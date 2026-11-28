@@ -285,7 +285,7 @@ def evaluate(
     if not scores:
         return Correction({"decision": "skipped", "reason": "no_candidates"})
     ranked = sorted(scores.items(), key=lambda item: item[1][0], reverse=True)
-    (kind, _), (top, label) = ranked[0]
+    (kind, identity), (top, label) = ranked[0]
     if kind == "area" and area_threshold is not None:
         threshold = area_threshold
     runner_up = ranked[1][1][0] if len(ranked) > 1 else 0
@@ -300,6 +300,7 @@ def evaluate(
         "decision": "candidate_only" if reason == "eligible" else "skipped",
         "reason": reason,
         "kind": kind,
+        "candidate_entity_id": identity if kind == "name" else None,
         "candidates": len(ranked),
         "input": input_text,
         "top_candidates": [

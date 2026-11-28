@@ -26,3 +26,4 @@
 {"date":"2026-11-28","dev_version":"dev-0026","summary":"Record slot rejection and LLM fallback policy decisions in the cautions."}
 {"date":"2026-11-28","dev_version":"dev-0027","summary":"Record ordered Assist correction diagnostics and top similarity candidates."}
 {"date":"2026-11-28","dev_version":"dev-0028","summary":"Add an opt-in detailed Assist debug setting with concise default diagnostics."}
+{"date":"2026-11-28","dev_version":"dev-0029","summary":"Execute a single fuzzy name correction after verifying the intent, remaining slots and entity target."}

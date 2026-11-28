@@ -29,8 +29,10 @@ from .settings import (
     THRESHOLD,
 )
 
-# Normalize only explicit on/off endings. Related files: settings.py, correction.py.
-_SPACED_POWER_ENDING = re.compile(r"(?<=\s)(켜|꺼)[ \t]+줘(?=\s*$)")
+# Join explicit action endings without changing the verb. Related files: settings.py, correction.py.
+_SPACED_ACTION_ENDING = re.compile(
+    r"(?<=\s)(켜|꺼|열어|닫아|틀어)[ \t]+(줘|주세요)(?=\s*$)"
+)
 
 
 async def async_setup_entry(
@@ -89,7 +91,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
             and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
         ):
-            local_text = _SPACED_POWER_ENDING.sub(r"\1줘", local_text)
+            local_text = _SPACED_ACTION_ENDING.sub(r"\1\2", local_text)
             if local_text != user_input.text:
                 result = await converse(text=local_text)
                 error_code = result.response.error_code

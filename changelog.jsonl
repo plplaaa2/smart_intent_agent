@@ -19,3 +19,4 @@
 {"date":"2026-11-28","dev_version":"dev-0019","summary":"Add opt-in LLM-first weather queries with one local fallback on a failed or empty reply."}
 {"date":"2026-11-28","dev_version":"dev-0020","summary":"Discover Assist Weather and Assist History providers and route opted-in lookups through a single local fallback."}
 {"date":"2026-11-28","dev_version":"dev-0021","summary":"Restore weather-only LLM priority and retain existing weather selections."}
+{"date":"2026-11-28","dev_version":"dev-0022","summary":"Route target misses to name correction and intent misses to action spacing."}

@@ -15,7 +15,7 @@ _LIGHT = re.compile(r"(?:(?P<area>.+?)\s+)?(?:불|등|전등|조명)$")
 _COMPOUND = re.compile(r"[\d,;!?]|(?:^|\s)(?:말고|말아|않게|않고|그리고|또는|전부|모두)(?:\s|$)")
 _MIN_GAP = 5
 
-# Build one spacing candidate from exposed names. Related file: conversation.py.
+# Match a named command while preserving its action text. Related file: conversation.py.
 _SPACING_COMMAND = re.compile(
     r"(?P<name>.+?)\s+(?P<verb>켜|꺼|열어|닫아|틀어)(?:[ \t]*(?P<ending>줘|주세요))?"
 )
@@ -106,7 +106,7 @@ def spacing_candidate(
     command = _SPACING_COMMAND.fullmatch(text.strip())
     if command is None:
         return text, None, None, "unsupported_shape"
-    name, verb, ending = command.groups()
+    name, verb, _ = command.groups()
     compact_name = "".join(name.split())
     matches: dict[str, str] = {}
     for target in targets:
@@ -121,9 +121,11 @@ def spacing_candidate(
     if not matches:
         return text, None, None, "no_exact_name"
     entity_id, label = next(iter(matches.items()))
-    candidate = f"{label} {verb}{ending or ''}"
+    start, end = command.span("name")
+    original = text.strip()
+    candidate = original[:start] + label + original[end:]
     expected = "HassTurnOff" if verb in ("꺼", "닫아") else "HassTurnOn"
-    return candidate, entity_id, expected, "candidate" if candidate != text else "unchanged"
+    return candidate, entity_id, expected, "candidate" if candidate != original else "unchanged"
 
 
 @dataclass(frozen=True)

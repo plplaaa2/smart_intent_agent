@@ -135,20 +135,23 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         spacing_debug: dict[str, object] = {}
         spacing_preview_attempted = False
         local_text = user_input.text
+        target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
         default_agent = conversation.async_get_agent(self.hass)
+        # Choose one spacing route from the original error. Related file: correction.py.
         if (
-            error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
-            and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+            self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
             and self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING])
         ):
-            local_text, entity_id, expected, reason = spacing_candidate(
-                local_text, self._correction_targets()
-            )
             template_candidate = None
-            # Scan loaded HA templates before the single preview. Related file: correction.py.
-            if reason in {"unsupported_shape", "no_exact_name", "unchanged"} and isinstance(
-                default_agent, DefaultAgent
-            ):
+            entity_id = expected = None
+            reason = "recognizer_unavailable"
+            if target_miss:
+                reason = "name_correction_disabled"
+                if self.entry.options.get(NAME, SWITCH_DEFAULTS[NAME]):
+                    local_text, entity_id, expected, reason = spacing_candidate(
+                        local_text, self._correction_targets()
+                    )
+            elif isinstance(default_agent, DefaultAgent):
                 language_intents = await default_agent.async_get_or_load_intents(user_input.language)
                 if language_intents is not None:
                     template_candidate, reason = await self.hass.async_add_executor_job(
@@ -157,7 +160,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     if template_candidate is not None:
                         local_text = template_candidate.text
                         expected = template_candidate.intent
-            retry: dict[str, object] = {"reason": reason}
+            retry: dict[str, object] = {
+                "reason": reason,
+                "mode": "name" if target_miss else "action",
+                "initial_error_code": error_code.value,
+            }
             spacing_debug["spacing_retry"] = retry
             if reason == "candidate":
                 spacing_preview_attempted = True
@@ -207,7 +214,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     "error_code": error_code.value if error_code is not None else None,
                 })
                 self._add_correction_debug(result.response, spacing_debug)
-                if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+                if target_miss or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
                     return result
 
         local_input = replace(
@@ -218,7 +225,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         )
         correction_debug = None
         if not spacing_preview_attempted:
-            correction_debug = await self._async_check_correction(local_input, default_agent)
+            correction_debug = await self._async_check_correction(
+                local_input, default_agent, allow_name=target_miss
+            )
         if correction_debug is not None or spacing_debug:
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         # Delegate only the final local intent miss. Related file: fallback.py.
@@ -252,6 +261,8 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         self,
         user_input: conversation.ConversationInput,
         default_agent: conversation.ConversationEntity | conversation.AbstractConversationAgent | None,
+        *,
+        allow_name: bool,
     ) -> dict[str, object] | None:
         """Return diagnostics without executing fuzzy corrections."""
         options = self.entry.options
@@ -261,7 +272,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         enabled = {
             kind
             for kind, key in (("area", AREA), ("name", NAME))
-            if options.get(key, SWITCH_DEFAULTS[key])
+            if (kind != "name" or allow_name) and options.get(key, SWITCH_DEFAULTS[key])
         }
         area_threshold = similarity_score(options, AREA_THRESHOLD)
         name_threshold = similarity_score(options, NAME_THRESHOLD)

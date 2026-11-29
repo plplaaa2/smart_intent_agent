@@ -1,7 +1,7 @@
 # Korea Smart Intent Agent for Home Assistant
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
-![version](https://img.shields.io/badge/version-v0.1.0-blue.svg?style=for-the-badge)
+![version](https://img.shields.io/badge/version-v0.2.0-blue.svg?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Me-F16061?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/plplaaa2)
 
 한국어 음성 명령을 Home Assistant의 로컬 대화 에이전트와 선택한 LLM 에이전트에 연결하는 Assist 구성요소입니다.
@@ -67,6 +67,8 @@ LLM 폴백을 사용하려면 **LLM 폴백 에이전트**에서 설치된 대화
 4. 설정을 저장한 뒤 같은 명령으로 다시 확인합니다. 점수가 기준을 넘더라도 후보의 유일성과 인텐트 미리보기 결과에 따라 적용되지 않을 수 있습니다.
 
 ## 지원
+
+버전별 변경 사항은 [변경 내역](CHANGELOG.md)에서 확인할 수 있습니다.
 
 문제는 [GitHub Issues](https://github.com/plplaaa2/smart_intent_agent/issues)에 Home Assistant 버전과 재현 방법을 포함해 알려주세요. 공유하는 로그에서 토큰과 개인 정보는 제거해 주세요.
 

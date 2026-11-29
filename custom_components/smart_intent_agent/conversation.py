@@ -20,13 +20,12 @@ from .correction import (
     action_spacing_candidate,
     area_candidate,
     evaluate,
+    exact_state_candidate,
     name_slot_candidate,
     spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
 from .settings import (
-    ACTION,
-    ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
     DEBUG,
@@ -41,7 +40,7 @@ from .settings import (
     similarity_score,
     weather_priority_selected,
 )
-# Use the lower threshold only for read-only intents. Related file: correction.py.
+# Identify read-only intents for unique area matching. Related file: correction.py.
 _AREA_QUERIES = {"HassClimateGetTemperature", "HassGetState", "HassTimerStatus"}
 _AREA_DOMAINS = {
     "HassClimateSetTemperature": "climate",
@@ -129,6 +128,36 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 )
             return outcome
 
+        # Delegate failed local requests at most once; never replay partial actions.
+        # Related files: fallback.py, correction.py.
+        async def finish_local(outcome, route, diagnostics=None):
+            if outcome.response.response_type != intent.IntentResponseType.ERROR:
+                return finish(outcome, route)
+            data = outcome.response.as_dict().get("data", {})
+            if isinstance(data, dict) and data.get("success"):
+                steps.append({"stage": "llm_fallback", "reason": "partial_success"})
+                return finish(outcome, route)
+            selected = self.entry.options.get(FALLBACK_AGENT)
+            if not selected or selected not in async_fallback_agents(self.hass, self.entry.entry_id):
+                steps.append({"stage": "llm_fallback", "reason": "agent_unavailable"})
+                return finish(outcome, route)
+            error = outcome.response.error_code
+            reason = error.value if error else "local_error"
+            async_conversation_trace_append(
+                ConversationTraceEventType.AGENT_DETAIL,
+                {"source": "smart_intent_agent", "mode": "llm_fallback", "reason": reason},
+            )
+            steps.append({"stage": "llm_fallback", "reason": reason})
+            try:
+                fallback_result = await traced_converse(text=user_input.text, agent_id=selected)
+            except Exception:
+                steps.append({"stage": "llm_fallback", "reason": "agent_error"})
+                return finish(outcome, route)
+            self._add_correction_debug(
+                fallback_result.response, {**(diagnostics or {}), "llm_fallback": reason}
+            )
+            return finish(fallback_result, "llm_fallback")
+
         # Finish weather routing here to avoid a second LLM call. Related file: fallback.py.
         options = self.entry.options
         if (
@@ -166,7 +195,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             intent.IntentResponseErrorCode.NO_INTENT_MATCH,
             intent.IntentResponseErrorCode.NO_VALID_TARGETS,
         ):
-            return finish(result, "local")
+            return await finish_local(result, "local")
 
         spacing_debug: dict[str, object] = {}
         # Only an executed retry consumes the retry budget. Related file: correction.py.
@@ -174,6 +203,48 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         local_text = user_input.text
         target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
         default_agent = conversation.async_get_agent(self.hass)
+        # Resolve one exact state-query target before general spacing candidates.
+        # Related file: correction.py.
+        if (
+            not target_miss
+            and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+            and self.entry.options.get(NAME, SWITCH_DEFAULTS[NAME])
+            and isinstance(default_agent, DefaultAgent)
+        ):
+            candidate, entity_id, reason = exact_state_candidate(
+                user_input.text, self._correction_targets()
+            )
+            if candidate:
+                preview = await default_agent.async_debug_recognize(
+                    replace(
+                        user_input, text=candidate,
+                        agent_id=conversation.HOME_ASSISTANT_AGENT,
+                        conversation_id=chat_log.conversation_id,
+                    )
+                )
+                matched_targets = {
+                    key for key, target in (preview or {}).get("targets", {}).items()
+                    if target.get("matched") is True
+                }
+                verified = bool(
+                    preview and preview.get("match")
+                    and preview.get("intent", {}).get("name") == "HassGetState"
+                    and set(preview.get("slots", {})) == {"name"}
+                    and matched_targets == {entity_id}
+                )
+                state_debug = {
+                    "reason": "verified_target" if verified else "preview_unverified",
+                    "corrected_text": candidate,
+                    "preview_details": preview,
+                }
+                # Preserve the candidate through later fallback paths. Related file: correction.py.
+                spacing_debug["state_query"] = state_debug
+                steps.append({"stage": "state_query_preview", "result": preview, **state_debug})
+                if verified:
+                    retry_result = await traced_converse(text=candidate)
+                    self._add_correction_debug(retry_result.response, {"state_query": state_debug})
+                    return await finish_local(retry_result, "local_retry", spacing_debug)
+                steps.append({"stage": "state_query_decision", **state_debug})
         # Choose one spacing route from the original error. Related file: correction.py.
         if (
             self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
@@ -261,11 +332,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 if target_miss and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
                     retry["returned_original"] = True
                     self._add_correction_debug(result.response, spacing_debug)
-                    return finish(result, "local_original_error")
+                    return await finish_local(result, "local_original_error", spacing_debug)
                 result = retry_result
                 self._add_correction_debug(result.response, spacing_debug)
                 if target_miss or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-                    return finish(result, "local_retry")
+                    return await finish_local(result, "local_retry", spacing_debug)
 
             if retry["reason"] not in {"verified_target", "verified_template"}:
                 steps.append({"stage": "spacing_decision", **retry})
@@ -297,40 +368,14 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     self._add_correction_debug(
                         result.response, {**correction_debug, **spacing_debug}
                     )
-                    return finish(result, "local_original_error")
+                    return await finish_local(result, "local_original_error", {**correction_debug, **spacing_debug})
                 self._add_correction_debug(
                     retry_result.response, {**correction_debug, **spacing_debug}
                 )
-                return finish(retry_result, "local_retry")
+                return await finish_local(retry_result, "local_retry", {**correction_debug, **spacing_debug})
         if correction_debug is not None or spacing_debug:
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
-        # Delegate only the final local intent miss. Related file: fallback.py.
-        if error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-            return finish(result, "local")
-
-        selected = self.entry.options.get(FALLBACK_AGENT)
-        if not selected or selected not in async_fallback_agents(self.hass, self.entry.entry_id):
-            steps.append({"stage": "llm_fallback", "reason": "agent_unavailable"})
-            return finish(result, "local")
-
-        async_conversation_trace_append(
-            ConversationTraceEventType.AGENT_DETAIL,
-            {
-                "source": "smart_intent_agent",
-                "mode": "llm_fallback",
-                "reason": "no_intent_match",
-            },
-        )
-        steps.append({"stage": "llm_fallback", "reason": "no_intent_match"})
-        result = await traced_converse(
-            text=user_input.text,
-            agent_id=selected,
-        )
-        self._add_correction_debug(
-            result.response,
-            {**(correction_debug or {}), **spacing_debug, "llm_fallback": "no_intent_match"},
-        )
-        return finish(result, "llm_fallback")
+        return await finish_local(result, "local", {**(correction_debug or {}), **spacing_debug})
 
     # Preview the candidate without executing it. Related files: correction.py, settings.py.
     async def _async_check_correction(
@@ -418,8 +463,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                         preview = "matched"
         diagnostics: dict[str, object] = {
             "mode": "correction_preview",
-            "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
-            "action_threshold": similarity_score(options, ACTION_THRESHOLD),
             "intent_preview": preview,
             "corrected_text": correction.candidate,
             "preview_details": preview_details,

@@ -8,22 +8,20 @@ from collections.abc import Mapping
 MASTER = "correction_enabled"
 AREA = "area_correction"
 NAME = "name_correction"
-ACTION = "action_correction"
 SPACING = "spacing_correction"
 DEBUG = "detailed_debug"
 LEGACY_THRESHOLD = "minimum_similarity"
 AREA_THRESHOLD = "area_similarity"
 NAME_THRESHOLD = "name_similarity"
-ACTION_THRESHOLD = "action_similarity"
 FALLBACK_AGENT = "fallback_agent"
 LLM_FIRST = "llm_first"
 LLM_FIRST_QUERIES = "llm_first_queries"
 WEATHER_QUERY = "weather"
-SCORE_CHOICES = tuple(range(70, 96, 5))
-DEFAULT_SCORE = 90
+SCORE_CHOICES = tuple(range(50, 96, 5))
+DEFAULT_SCORE = 75
 
 # Keep spacing retries enabled for existing entries. Related files: config_flow.py, conversation.py.
-SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, ACTION: False, SPACING: True}
+SWITCH_DEFAULTS = {MASTER: False, AREA: True, NAME: True, SPACING: True}
 
 
 # Read old and new weather options. Related files: config_flow.py, conversation.py.

@@ -20,6 +20,28 @@ _SPACING_COMMAND = re.compile(
     r"(?P<name>.+?)\s+(?P<verb>켜|꺼|열어|닫아|틀어)(?:[ \t]*(?P<ending>줘|주세요))?"
 )
 
+# Build one exact state query for an exposed entity. Related file: conversation.py.
+_STATE_QUESTION = re.compile(r"(?P<name>.+?)\s+어때(?:요)?[?？.!。]?$")
+
+
+def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None, str | None, str]:
+    """Resolve a single entity and use a standard state-query sentence."""
+    question = _STATE_QUESTION.fullmatch(text.strip())
+    if question is None:
+        return None, None, "unsupported_shape"
+    name = question["name"].strip()
+    matches: dict[str, str] = {}
+    for target in targets:
+        if target.kind != "name":
+            continue
+        for label in target.labels:
+            if isinstance(label, str) and label.casefold() == name.casefold():
+                matches[target.identity] = label
+    if len(matches) != 1:
+        return None, None, "ambiguous_name" if matches else "no_exact_name"
+    entity_id, label = next(iter(matches.items()))
+    return f"{label} 상태", entity_id, "candidate"
+
 # Relax spaces inside literal Hangul words only. Related file: conversation.py.
 _TEMPLATE_TOKEN = re.compile(r"\{[^{}]+\}|[가-힣]{2,}|\s+|.", re.DOTALL)
 
@@ -197,7 +219,7 @@ def area_candidate(
     ranked.sort(key=lambda item: item[0], reverse=True)
     top = ranked[0][0] if ranked else 0
     runner_up = ranked[1][0] if len(ranked) > 1 else 0
-    minimum = 70 if query else threshold
+    minimum = threshold
     eligible = sum(score >= minimum for score, _ in ranked)
     details = {
         "kind": "area",

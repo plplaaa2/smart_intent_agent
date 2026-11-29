@@ -26,8 +26,6 @@ from .correction import (
 )
 from .fallback import async_fallback_agents, is_weather_query
 from .settings import (
-    ACTION,
-    ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
     DEBUG,
@@ -42,7 +40,7 @@ from .settings import (
     similarity_score,
     weather_priority_selected,
 )
-# Use the lower threshold only for read-only intents. Related file: correction.py.
+# Identify read-only intents for unique area matching. Related file: correction.py.
 _AREA_QUERIES = {"HassClimateGetTemperature", "HassGetState", "HassTimerStatus"}
 _AREA_DOMAINS = {
     "HassClimateSetTemperature": "climate",
@@ -465,8 +463,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                         preview = "matched"
         diagnostics: dict[str, object] = {
             "mode": "correction_preview",
-            "action_enabled": options.get(ACTION, SWITCH_DEFAULTS[ACTION]),
-            "action_threshold": similarity_score(options, ACTION_THRESHOLD),
             "intent_preview": preview,
             "corrected_text": correction.candidate,
             "preview_details": preview_details,

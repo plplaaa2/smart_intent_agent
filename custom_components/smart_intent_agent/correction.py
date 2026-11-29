@@ -219,7 +219,7 @@ def area_candidate(
     ranked.sort(key=lambda item: item[0], reverse=True)
     top = ranked[0][0] if ranked else 0
     runner_up = ranked[1][0] if len(ranked) > 1 else 0
-    minimum = 70 if query else threshold
+    minimum = threshold
     eligible = sum(score >= minimum for score, _ in ranked)
     details = {
         "kind": "area",

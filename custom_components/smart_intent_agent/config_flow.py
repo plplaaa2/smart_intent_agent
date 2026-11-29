@@ -8,6 +8,7 @@ import probatio
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers.selector import (
     BooleanSelector,
     SelectSelector,
@@ -17,8 +18,6 @@ from homeassistant.helpers.selector import (
 
 from .fallback import async_fallback_agents
 from .settings import (
-    ACTION,
-    ACTION_THRESHOLD,
     AREA,
     AREA_THRESHOLD,
     DEBUG,
@@ -45,17 +44,17 @@ _SWITCH_FIELDS = {
     SPACING: "띄어쓰기 보정",
     AREA: "영역 이름 보정",
     NAME: "기기 이름 보정",
-    ACTION: "동작 표현 보정 (준비 중)",
 }
 _SCORE_FIELDS = {
     AREA_THRESHOLD: "영역 이름 최소 유사도",
     NAME_THRESHOLD: "기기 이름 최소 유사도",
-    ACTION_THRESHOLD: "동작 표현 최소 유사도 (준비 중)",
 }
 _FALLBACK_FIELD = "LLM 폴백 에이전트"
 _DEBUG_FIELD = "상세 디버그"
 _LLM_FIRST_FIELD = "LLM 우선 사용"
 _LLM_FIRST_QUERIES_FIELD = "LLM 우선 조회 항목"
+_CORRECTION_SECTION = "보정 세부 설정"
+_LLM_SECTION = "LLM 우선 조회 설정"
 
 
 class KoreanIntentConfigFlow(ConfigFlow, domain="smart_intent_agent"):
@@ -91,12 +90,18 @@ class FallbackOptionsFlow(OptionsFlow):
         if user_input is not None:
             selected = user_input.get(_FALLBACK_FIELD)
             if selected and (selected == DISABLED or selected == saved or selected in agents):
-                options.update({key: user_input[field] for key, field in _SWITCH_FIELDS.items()})
-                options.update({key: int(user_input[field]) for key, field in _SCORE_FIELDS.items()})
+                # Flatten section data to retain existing option keys. Related files: settings.py, conversation.py.
+                correction = user_input[_CORRECTION_SECTION]
+                options[MASTER] = user_input[_SWITCH_FIELDS[MASTER]]
+                options.update({key: correction[field] for key, field in _SWITCH_FIELDS.items() if key != MASTER})
+                options.update({key: int(correction[field]) for key, field in _SCORE_FIELDS.items()})
                 options[LLM_FIRST] = user_input[_LLM_FIRST_FIELD]
-                options[LLM_FIRST_QUERIES] = user_input[_LLM_FIRST_QUERIES_FIELD]
+                options[LLM_FIRST_QUERIES] = user_input[_LLM_SECTION][_LLM_FIRST_QUERIES_FIELD]
                 options[DEBUG] = user_input[_DEBUG_FIELD]
                 options.pop(LEGACY_THRESHOLD, None)
+                # Remove retired options when saving. Related files: settings.py, conversation.py.
+                options.pop("action_correction", None)
+                options.pop("action_similarity", None)
                 if selected == DISABLED:
                     options.pop(FALLBACK_AGENT, None)
                 else:
@@ -116,22 +121,35 @@ class FallbackOptionsFlow(OptionsFlow):
             step_id="init",
             data_schema=probatio.Schema(
                 {
-                    **{
-                        probatio.Required(
-                            field, default=options.get(key, SWITCH_DEFAULTS[key])
-                        ): BooleanSelector()
-                        for key, field in _SWITCH_FIELDS.items()
-                    },
-                    **{
-                        probatio.Required(
-                            field, default=str(similarity_score(options, key))
-                        ): SelectSelector(
-                            SelectSelectorConfig(
-                                options=score_choices, mode=SelectSelectorMode.DROPDOWN
-                            )
-                        )
-                        for key, field in _SCORE_FIELDS.items()
-                    },
+                    probatio.Required(
+                        _SWITCH_FIELDS[MASTER], default=options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+                    ): BooleanSelector(),
+                    probatio.Required(_CORRECTION_SECTION): section(
+                        probatio.Schema(
+                            {
+                                **{
+                                    probatio.Required(
+                                        field, default=options.get(key, SWITCH_DEFAULTS[key])
+                                    ): BooleanSelector()
+                                    for key, field in _SWITCH_FIELDS.items() if key != MASTER
+                                },
+                                **{
+                                    probatio.Required(
+                                        field, default=str(similarity_score(options, key))
+                                    ): SelectSelector(
+                                        SelectSelectorConfig(
+                                            options=score_choices, mode=SelectSelectorMode.DROPDOWN
+                                        )
+                                    )
+                                    for key, field in _SCORE_FIELDS.items()
+                                },
+                            }
+                        ),
+                        {"collapsed": False},
+                    ),
+                    probatio.Required(
+                        _DEBUG_FIELD, default=options.get(DEBUG, False)
+                    ): BooleanSelector(),
                     probatio.Required(
                         _FALLBACK_FIELD, default=saved or DISABLED
                     ): SelectSelector(
@@ -140,18 +158,22 @@ class FallbackOptionsFlow(OptionsFlow):
                     probatio.Required(
                         _LLM_FIRST_FIELD, default=options.get(LLM_FIRST, False)
                     ): BooleanSelector(),
-                    probatio.Required(
-                        _DEBUG_FIELD, default=options.get(DEBUG, False)
-                    ): BooleanSelector(),
-                    probatio.Required(
-                        _LLM_FIRST_QUERIES_FIELD,
-                        default=[WEATHER_QUERY] if weather_priority_selected(options) else [],
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=[{"value": WEATHER_QUERY, "label": "날씨 조회"}],
-                            multiple=True,
-                            mode=SelectSelectorMode.LIST,
-                        )
+                    probatio.Required(_LLM_SECTION): section(
+                        probatio.Schema(
+                            {
+                                probatio.Required(
+                                    _LLM_FIRST_QUERIES_FIELD,
+                                    default=[WEATHER_QUERY] if weather_priority_selected(options) else [],
+                                ): SelectSelector(
+                                    SelectSelectorConfig(
+                                        options=[{"value": WEATHER_QUERY, "label": "날씨 조회"}],
+                                        multiple=True,
+                                        mode=SelectSelectorMode.LIST,
+                                    )
+                                ),
+                            }
+                        ),
+                        {"collapsed": False},
                     ),
                 }
             ),

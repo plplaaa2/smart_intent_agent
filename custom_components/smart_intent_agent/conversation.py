@@ -354,7 +354,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             )
             steps.append({"stage": "similarity", "result": correction_debug})
         # Execute a verified single-entity correction once. Related file: correction.py.
-        if correction_debug and correction_debug.get("verified_entity"):
+        if correction_debug and (correction_debug.get("verified_entity") or correction_debug.get("verified_area")):
             corrected = correction_debug.get("corrected_text")
             if isinstance(corrected, str):
                 retry_result = await traced_converse(text=corrected)
@@ -398,12 +398,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         area_threshold = similarity_score(options, AREA_THRESHOLD)
         name_threshold = similarity_score(options, NAME_THRESHOLD)
         targets = self._correction_targets()
-        if "area" in enabled and isinstance(default_agent, DefaultAgent):
-            area_debug = await self._async_preview_area(
-                user_input, default_agent, targets, area_threshold
-            )
-            if area_debug is not None:
-                return {"mode": "correction_preview", "area_correction": area_debug}
         legacy_targets = [
             target for target in targets
             if target.kind != "area" or "light" in target.domains
@@ -412,13 +406,21 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         if "name" in enabled and isinstance(default_agent, DefaultAgent):
             original_query = await default_agent.async_debug_recognize(user_input)
         unmatched_query = (original_query or {}).get("unmatched_slots", {})
+        # Restrict unresolved names to an explicitly recognized area when available.
+        # Related file: correction.py.
+        name_targets = targets
+        matched_area = (original_query or {}).get("slots", {}).get("area")
+        if isinstance(matched_area, str):
+            areas = [target for target in targets if target.kind == "area" and matched_area.casefold() in {label.casefold() for label in target.labels if isinstance(label, str)}]
+            if len(areas) == 1:
+                name_targets = [target for target in targets if target.kind == "name" and target.area_id == areas[0].identity]
         if (
             (original_query or {}).get("intent", {}).get("name") == "HassGetState"
             and set(unmatched_query) == {"name"}
             and isinstance(unmatched_query["name"], str)
         ):
             correction = name_slot_candidate(
-                user_input.text, unmatched_query["name"], targets, name_threshold
+                user_input.text, unmatched_query["name"], name_targets, name_threshold
             )
         elif (
             (original_query or {}).get("intent", {}).get("name") == "HassTurnOn"
@@ -442,7 +444,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             )
         else:
             correction = evaluate(
-                user_input.text, legacy_targets, enabled, name_threshold,
+                user_input.text, [target for target in legacy_targets if target.kind == "name"], enabled, name_threshold,
                 area_threshold=area_threshold,
             )
         preview = "not_attempted"
@@ -492,6 +494,16 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 == {key: value for key, value in candidate_slots.items() if key != "name"}
                 and set(candidate_slots) == set(original_slots) | {"name"}
             )
+        # Try an area only after no entity candidate was verified. Related file: correction.py.
+        if not diagnostics.get("verified_entity") and "area" in enabled and isinstance(default_agent, DefaultAgent):
+            area_debug = await self._async_preview_area(
+                user_input, default_agent, targets, area_threshold
+            )
+            if area_debug is not None:
+                diagnostics["area_correction"] = area_debug
+                if area_debug.get("verified_area"):
+                    diagnostics["corrected_text"] = area_debug["corrected_text"]
+                    diagnostics["verified_area"] = True
         async_conversation_trace_append(
             ConversationTraceEventType.AGENT_DETAIL,
             {
@@ -520,7 +532,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         intent_name = original.get("intent", {}).get("name")
         if "area" not in unmatched or not intent_name:
             return None
-        if set(unmatched) != {"area"} or not isinstance(unmatched["area"], str):
+        if not set(unmatched) <= {"area", "name"} or not isinstance(unmatched["area"], str):
             return {"reason": "other_unresolved_slots"}
         slots = original.get("slots", {})
         domain = slots.get("domain") or _AREA_DOMAINS.get(intent_name)
@@ -536,31 +548,59 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         correction, area = area_candidate(
             user_input.text, unmatched["area"], eligible, threshold,
             query=intent_name in _AREA_QUERIES,
+            allow_exact="name" in unmatched,
         )
         diagnostics: dict[str, object] = {**correction.details, "intent": intent_name}
         if correction.candidate is None or area is None:
             return diagnostics
-        diagnostics["corrected_text"] = correction.candidate
-        confirmed = await recognize(replace(user_input, text=correction.candidate))
+        corrected = correction.candidate
+        expected_entity = None
+        # Correct an unresolved entity only within the uniquely chosen area.
+        # Related files: correction.py, settings.py.
+        if "name" in unmatched:
+            if not self.entry.options.get(NAME, SWITCH_DEFAULTS[NAME]) or not isinstance(unmatched["name"], str):
+                return {**diagnostics, "reason": "name_correction_disabled_or_unclear"}
+            names = [target for target in targets if target.kind == "name" and target.area_id == area.identity]
+            name_correction = name_slot_candidate(
+                corrected, unmatched["name"], names, similarity_score(self.entry.options, NAME_THRESHOLD),
+                allow_exact=True,
+            )
+            diagnostics["name_correction"] = name_correction.details
+            if name_correction.candidate is None:
+                return diagnostics
+            corrected = name_correction.candidate
+            expected_entity = name_correction.details.get("candidate_entity_id")
+        diagnostics["corrected_text"] = corrected
+        confirmed = await recognize(replace(user_input, text=corrected))
         diagnostics["original_preview"] = original
         diagnostics["candidate_preview"] = confirmed
         confirmed_slots = confirmed.get("slots", {}) if confirmed else {}
         original_values = {
             key: slot["value"] for key, slot in original.get("details", {}).items()
-            if key != "area"
+            if key not in unmatched
         }
         confirmed_values = {
             key: slot["value"] for key, slot in (confirmed or {}).get("details", {}).items()
-            if key != "area"
+            if key not in unmatched
         }
-        matches = (
+        matched_targets = {
+            key for key, item in (confirmed or {}).get("targets", {}).items()
+            if isinstance(item, dict) and item.get("matched") is True
+        }
+        # Require an explicit matching area target; never infer a target from text alone.
+        # Related files: correction.py, settings.py.
+        matches = bool(
             confirmed
             and confirmed.get("match")
             and confirmed.get("intent", {}).get("name") == intent_name
             and confirmed_slots.get("area") == area.labels[0]
             and confirmed_values == original_values
+            and area.identity in matched_targets
+            and (expected_entity is None or matched_targets - {area.identity} == {expected_entity})
+            and not confirmed.get("unmatched_slots")
         )
         diagnostics["intent_preview"] = "matched" if matches else "unverified"
+        diagnostics["verified_area"] = matches
         return diagnostics
 
     @staticmethod
@@ -616,11 +656,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 continue
             # Resolve computed aliases before ranking. Related file: correction.py.
             aliases = entity_registry.async_get_entity_aliases(self.hass, entry) if entry else ()
-            targets.append(Target("name", state.entity_id, (state.name, *aliases)))
             area_id = entry.area_id if entry else None
             if not area_id and entry and entry.device_id:
                 device = devices.async_get(entry.device_id)
                 area_id = device.area_id if device else None
+            targets.append(Target("name", state.entity_id, (state.name, *aliases), area_id=area_id))
             if area_id:
                 area_domains.setdefault(area_id, set()).add(state.domain)
                 if state.domain == "climate" or (

@@ -191,6 +191,7 @@ class Target:
     labels: tuple[str, ...]
     domains: frozenset[str] = frozenset()
     has_temperature: bool = False
+    area_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,8 @@ class Correction:
 
 # Rank only the area span identified by HA. Related file: conversation.py.
 def area_candidate(
-    text: str, unmatched: str, targets: list[Target], threshold: int, *, query: bool
+    text: str, unmatched: str, targets: list[Target], threshold: int, *, query: bool,
+    allow_exact: bool = False,
 ) -> tuple[Correction, Target | None]:
     """Return a single area replacement and the ranking diagnostics."""
     spans = list(re.finditer(re.escape(unmatched.strip()), text, re.IGNORECASE))
@@ -236,9 +238,11 @@ def area_candidate(
     }
     if not eligible:
         return Correction({**details, "reason": "below_threshold" if ranked else "no_candidates"}), None
-    if (query and eligible != 1) or (not query and top - runner_up < _MIN_GAP):
+    if eligible != 1:
         return Correction({**details, "reason": "ambiguous_target"}), None
     if top == 100:
+        if allow_exact:
+            return Correction({**details, "reason": "exact_target"}, text), ranked[0][1]
         return Correction({**details, "reason": "exact_target"}), None
     target = ranked[0][1]
     start, end = spans[0].span()
@@ -268,7 +272,7 @@ def _score(left: str, right: str) -> int:
 
 # Build a local-only candidate and safe trace metadata. Related file: conversation.py.
 def name_slot_candidate(
-    text: str, unmatched: str, targets: list[Target], threshold: int
+    text: str, unmatched: str, targets: list[Target], threshold: int, *, allow_exact: bool = False
 ) -> Correction:
     """Rank exposed entity names for a single unresolved query slot."""
     name = unmatched.strip()
@@ -298,7 +302,7 @@ def name_slot_candidate(
         return Correction({**details, "reason": "below_threshold" if ranked else "no_candidates"})
     if top - runner_up < _MIN_GAP:
         return Correction({**details, "reason": "ambiguous_target"})
-    if top == 100:
+    if top == 100 and not allow_exact:
         return Correction({**details, "reason": "exact_target"})
     _, target, label = ranked[0]
     start, end = spans[0].span()
@@ -327,7 +331,9 @@ def evaluate(
     target_text = command["target"]
     start, end = command.span("target")
     kind_filter = None
-    if light := _LIGHT.fullmatch(target_text):
+    # Preserve the full spoken name when ranking entity-only targets first.
+    # Related file: conversation.py.
+    if any(target.kind == "area" for target in targets) and (light := _LIGHT.fullmatch(target_text)):
         if not light["area"]:
             return Correction({"decision": "skipped", "reason": "intent_area_context"})
         target_text = light["area"]

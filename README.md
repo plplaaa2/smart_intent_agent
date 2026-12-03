@@ -1,7 +1,7 @@
 # Korea Smart Intent Agent for Home Assistant
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
-![version](https://img.shields.io/badge/version-v0.2.0-blue.svg?style=for-the-badge)
+![version](https://img.shields.io/badge/version-v0.2.1-blue.svg?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Me-F16061?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/plplaaa2)
 
 한국어 음성 명령을 Home Assistant의 로컬 대화 에이전트와 선택한 LLM 에이전트에 연결하는 Assist 구성요소입니다.

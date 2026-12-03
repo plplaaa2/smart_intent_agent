@@ -46,14 +46,16 @@ class SpacingTests(TestCase):
         })
         for raw in ("스피커 잠깐 멈 춰 줘", "스피커 잠깐 멈춰줘", "스피커 잠깐멈춰줘"):
             with self.subTest(raw=raw):
-                candidate, reason, _ = action_spacing_candidate(raw, definition)
+                candidates, reason, _ = action_spacing_candidate(raw, definition)
                 self.assertEqual(reason, "candidate")
+                self.assertEqual(len(candidates), 1)
+                candidate = candidates[0]
                 self.assertEqual(candidate.text, "스피커 잠깐 멈춰 줘")
                 self.assertEqual(candidate.slots, {"name": "스피커"})
 
         for raw in ("스피커잠깐 멈춰 줘", "스피커 잠깐 멍춰줘"):
             with self.subTest(raw=raw):
-                self.assertIsNone(action_spacing_candidate(raw, definition)[0])
+                self.assertFalse(action_spacing_candidate(raw, definition)[0])
 
     def test_two_fixed_domains_make_one_spelling_ambiguous(self):
         definition = Intents.from_dict({
@@ -63,8 +65,8 @@ class SpacingTests(TestCase):
                 for domain in ("light", "switch")
             ]}},
         })
-        candidate, reason, _ = action_spacing_candidate("거실 기기 꺼줘", definition)
-        self.assertIsNone(candidate)
+        candidates, reason, _ = action_spacing_candidate("거실 기기 꺼줘", definition)
+        self.assertFalse(candidates)
         self.assertEqual(reason, "ambiguous_action_spacing")
 
 
@@ -221,3 +223,96 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.assertIs(result, original_result)
         converse.assert_awaited_once()
         get_agent.assert_not_called()
+
+    async def check_action_retry(self, text, corrected, definition, before, after, *, error_code, expected_retry):
+        self.agent.hass = SimpleNamespace(
+            async_add_executor_job=AsyncMock(side_effect=lambda func, *args: func(*args))
+        )
+        self.local.async_get_or_load_intents = AsyncMock(return_value=SimpleNamespace(intents=definition))
+        self.local.async_debug_recognize = AsyncMock(
+            side_effect=lambda message: {text: before, corrected: after}.get(message.text)
+        )
+        miss = Mock(response_type=intent.IntentResponseType.ERROR, error_code=error_code, success_results=[])
+        miss.as_dict.return_value = {"response_type": "error", "data": {}}
+        miss.speech = {}
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[])
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        hit.speech = {}
+        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
+        with (
+            patch.object(agent_module.conversation, "async_converse", converse),
+            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+        ):
+            await self.agent._async_handle_message(
+                _ConversationInput(text), SimpleNamespace(conversation_id="test")
+            )
+        self.local.async_get_or_load_intents.assert_awaited_once()
+        self.assertEqual(
+            [call.kwargs["text"] for call in converse.await_args_list],
+            [text, corrected] if expected_retry else [text],
+        )
+
+    async def test_spacing_after_target_error_preserves_area_or_rejects_retry(self):
+        area_template = "{area} <light> 꺼[줘]"
+        name_template = "{name} 꺼[줘]"
+        definition = Intents.from_dict({
+            "language": "ko",
+            "expansion_rules": {"light": "(조명|전등|등|불)"},
+            "intents": {"HassTurnOff": {"data": [
+                {"sentences": [area_template], "slots": {"domain": "light"}},
+                {"sentences": ["{area} {name} 꺼[줘]", name_template]},
+            ]}},
+        })
+        area_preview = recognition("HassTurnOff", {"area": "거실", "domain": "light"},
+                                   targets={"light.lamp": True, "light.ceiling": True})
+        area_preview["details"]["domain"]["text"] = ""
+        area_preview["sentence_template"] = area_template
+        named_preview = recognition("HassTurnOff", {"name": "거실 등"}, targets={"light.lamp": True})
+        named_preview["sentence_template"] = name_template
+        for label, after, expected in (("불", area_preview, True), ("등", named_preview, False)):
+            with self.subTest(label=label):
+                before = recognition("HassTurnOff", {"area": "거실"}, unmatched={"name": label})
+                await self.check_action_retry(
+                    f"거실 {label} 꺼 줘", f"거실 {label} 꺼줘", definition, before, after,
+                    error_code=intent.IntentResponseErrorCode.NO_VALID_TARGETS, expected_retry=expected,
+                )
+
+    async def test_cover_spacing_uses_the_matching_ha_template(self):
+        self.targets.append(Target("name", "cover.curtain", ("커튼",), frozenset({"cover"}),
+                                   area_id="living_room", floor_id="first"))
+        for verb, rule, expected in (
+            ("열어", "open", "HassTurnOn"), ("닫아", "close", "HassTurnOff"),
+            ("올려", "open", "HassTurnOn"), ("내려", "close", "HassTurnOff"),
+        ):
+            with self.subTest(verb=verb):
+                template = f"{{name}} <{rule}>"
+                definition = Intents.from_dict({
+                    "language": "ko",
+                    "expansion_rules": {rule: f"({verb}|{verb}줘)"},
+                    "intents": {expected: {"data": [
+                        {"sentences": [f"{{cover_classes:device_class}} <{rule}>"], "slots": {"domain": "cover"}},
+                        {"sentences": [template]},
+                    ]}},
+                })
+                after = recognition(expected, {"name": "커튼"}, targets={"cover.curtain": True})
+                after["sentence_template"] = template
+                await self.check_action_retry(
+                    f"커튼 {verb} 줘", f"커튼 {verb}줘", definition, None, after,
+                    error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH, expected_retry=True,
+                )
+
+    async def test_state_query_spacing_is_checked_but_action_execution_errors_are_not_retried(self):
+        template = "{name} 상태 알려줘"
+        definition = Intents.from_dict({
+            "language": "ko",
+            "intents": {"HassGetState": {"data": [{"sentences": [template]}]}},
+        })
+        after = recognition("HassGetState", {"name": "장스탠드"}, targets={"light.lamp": True})
+        after["sentence_template"] = template
+        for error_code, expected in ((intent.IntentResponseErrorCode.NO_INTENT_MATCH, True),
+                                     (intent.IntentResponseErrorCode.FAILED_TO_HANDLE, False)):
+            with self.subTest(error_code=error_code):
+                await self.check_action_retry(
+                    "장스탠드 상태 알려 줘", "장스탠드 상태 알려줘", definition, None, after,
+                    error_code=error_code, expected_retry=expected,
+                )

@@ -65,13 +65,13 @@ def _use_slot_names(expression: Expression) -> Expression:
 
 def action_spacing_candidate(
     text: str, intents: Intents
-) -> tuple[ActionSpacingCandidate | None, str, list[dict[str, object]]]:
-    """Find one correction using the loaded sentence templates."""
+) -> tuple[list[ActionSpacingCandidate], str, list[dict[str, object]]]:
+    """Find one spelling and keep its templates for HA to resolve."""
     text = text.strip()
     if len(text) > 100 or not re.search(r"[가-힣][ \t]*[가-힣]", text):
-        return None, "unsupported_shape", []
+        return [], "unsupported_shape", []
 
-    candidate = None
+    candidates: list[ActionSpacingCandidate] = []
     shared_rules = {
         name: replace(rule, expression=_use_slot_names(rule.expression))
         for name, rule in intents.expansion_rules.items()
@@ -99,15 +99,14 @@ def action_spacing_candidate(
                     found = ActionSpacingCandidate(
                         corrected, intent_data.name, sentence.text, slots, data.slots
                     )
-                    if candidate is not None and candidate != found:
+                    # Reject different edits, intents or fixed values for the same slots.
+                    # Related file: conversation.py.
+                    for candidate in candidates:
                         if (
-                            candidate.text != found.text
-                            or candidate.intent != found.intent
-                            or candidate.slots != found.slots
-                            or candidate.fixed_slots != found.fixed_slots
+                            candidate.text != found.text or candidate.intent != found.intent
+                            or (candidate.slots == found.slots and candidate.fixed_slots != found.fixed_slots)
                         ):
-                            # Record the first distinct interpretations. Related file: conversation.py.
-                            return None, "ambiguous_action_spacing", [
+                            return [], "ambiguous_action_spacing", [
                                 {
                                     "corrected_text": item.text,
                                     "intent": item.intent,
@@ -117,9 +116,9 @@ def action_spacing_candidate(
                                 }
                                 for item in (candidate, found)
                             ]
-                        continue
-                    candidate = found
-    return candidate, "candidate" if candidate else "no_action_spacing_match", []
+                    if found not in candidates:
+                        candidates.append(found)
+    return candidates, "candidate" if candidates else "no_action_spacing_match", []
 
 
 def _match_action_spacing(text: str, sample: str) -> tuple[str, dict[str, str]] | None:

@@ -10,9 +10,6 @@ import unicodedata
 
 from hassil import Expression, Group, Intents, ListReference, sample_expression
 
-_ACTION = re.compile(r"(?P<target>.+?)\s+(?:켜|꺼|열어|닫아)(?:\s*(?:줘|주세요))?$")
-_LIGHT = re.compile(r"(?:(?P<area>.+?)\s+)?(?:불|등|전등|조명)$")
-_COMPOUND = re.compile(r"[\d,;!?]|(?:^|\s)(?:말고|말아|않게|않고|그리고|또는|전부|모두)(?:\s|$)")
 _MIN_GAP = 5
 
 # Normalize name and action spacing together. Related file: conversation.py.
@@ -42,8 +39,9 @@ def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None,
     entity_id, label = next(iter(matches.items()))
     return f"{label} 상태", entity_id, "candidate"
 
-# Relax spaces inside literal Hangul words only. Related file: conversation.py.
+# Correct spacing in literal Hangul without moving slot boundaries. Related file: conversation.py.
 _TEMPLATE_TOKEN = re.compile(r"\{[^{}]+\}|[가-힣]{2,}|\s+|.", re.DOTALL)
+_HANGUL_WORD = re.compile(r"[가-힣]+")
 
 
 @dataclass(frozen=True)
@@ -52,6 +50,7 @@ class ActionSpacingCandidate:
     intent: str
     template: str | None
     slots: dict[str, str]
+    fixed_slots: dict[str, object]
 
 
 # Have HassIL sample output slot names instead of list names. Related file: conversation.py.
@@ -69,7 +68,7 @@ def action_spacing_candidate(
 ) -> tuple[ActionSpacingCandidate | None, str, list[dict[str, object]]]:
     """Find one correction using the loaded sentence templates."""
     text = text.strip()
-    if len(text) > 100 or not re.search(r"[가-힣][ \t]+[가-힣]", text):
+    if len(text) > 100 or not re.search(r"[가-힣][ \t]*[가-힣]", text):
         return None, "unsupported_shape", []
 
     candidate = None
@@ -98,13 +97,14 @@ def action_spacing_candidate(
                         continue
                     corrected, slots = match
                     found = ActionSpacingCandidate(
-                        corrected, intent_data.name, sentence.text, slots
+                        corrected, intent_data.name, sentence.text, slots, data.slots
                     )
                     if candidate is not None and candidate != found:
                         if (
                             candidate.text != found.text
                             or candidate.intent != found.intent
                             or candidate.slots != found.slots
+                            or candidate.fixed_slots != found.fixed_slots
                         ):
                             # Record the first distinct interpretations. Related file: conversation.py.
                             return None, "ambiguous_action_spacing", [
@@ -113,6 +113,7 @@ def action_spacing_candidate(
                                     "intent": item.intent,
                                     "template": item.template,
                                     "slots": item.slots,
+                                    "fixed_slots": item.fixed_slots,
                                 }
                                 for item in (candidate, found)
                             ]
@@ -122,31 +123,38 @@ def action_spacing_candidate(
 
 
 def _match_action_spacing(text: str, sample: str) -> tuple[str, dict[str, str]] | None:
-    """Capture slots verbatim and join split words in the literal template."""
+    """Restore spacing inside and between literal words."""
     pattern = []
-    words = []
+    replacements: list[str] = []
     slot_names: list[str] = []
-    for part in _TEMPLATE_TOKEN.findall(sample.strip()):
+    parts = _TEMPLATE_TOKEN.findall(sample.strip())
+    for index, part in enumerate(parts):
         if part.startswith("{") and part.endswith("}"):
             pattern.append(f"(?P<s{len(slot_names)}>.+?)")
             slot_names.append(part[1:-1])
         elif part.isspace():
-            pattern.append(r"\s+")
+            if _HANGUL_WORD.fullmatch(parts[index - 1]) and _HANGUL_WORD.fullmatch(parts[index + 1]):
+                pattern.append(rf"(?P<w{len(replacements)}>[ \t]*)")
+                replacements.append(" ")
+            else:
+                pattern.append(r"\s+")
         elif len(part) > 1:
             word = r"[ \t]*".join(part)
-            pattern.append(f"(?P<w{len(words)}>{word})")
-            words.append(part)
+            pattern.append(f"(?P<w{len(replacements)}>{word})")
+            replacements.append(part)
         else:
             pattern.append(re.escape(part))
-    if not words or len(slot_names) > 4 or len(set(slot_names)) != len(slot_names):
+    if not replacements or len(slot_names) > 4 or len(set(slot_names)) != len(slot_names):
         return None
     match = re.fullmatch("".join(pattern), text, re.IGNORECASE)
     if match is None:
         return None
     corrected = text
-    for index in reversed(range(len(words))):
+    for index in reversed(range(len(replacements))):
         start, end = match.span(f"w{index}")
-        corrected = corrected[:start] + "".join(text[start:end].split()) + corrected[end:]
+        replacement = replacements[index]
+        if replacement != " " or start == end:
+            corrected = corrected[:start] + replacement + corrected[end:]
     if corrected == text:
         return None
     return corrected, {
@@ -192,6 +200,7 @@ class Target:
     domains: frozenset[str] = frozenset()
     has_temperature: bool = False
     area_id: str | None = None
+    floor_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,7 +213,7 @@ class Correction:
 
 # Rank only the area span identified by HA. Related file: conversation.py.
 def area_candidate(
-    text: str, unmatched: str, targets: list[Target], threshold: int, *, query: bool,
+    text: str, unmatched: str, targets: list[Target], threshold: int, *,
     allow_exact: bool = False,
 ) -> tuple[Correction, Target | None]:
     """Return a single area replacement and the ranking diagnostics."""
@@ -311,83 +320,3 @@ def name_slot_candidate(
          "candidate_entity_id": target.identity},
         text[:start] + label + text[end:],
     )
-
-
-def evaluate(
-    text: str,
-    targets: list[Target],
-    enabled: set[str],
-    threshold: int,
-    *,
-    area_threshold: int | None = None,
-) -> Correction:
-    """Replace only the target span when one candidate clears both score limits."""
-    text = text.strip()
-    if len(text) > 100 or _COMPOUND.search(text):
-        return Correction({"decision": "skipped", "reason": "unsupported_shape"})
-    if not (command := _ACTION.fullmatch(text)):
-        return Correction({"decision": "skipped", "reason": "action_unclear"})
-
-    target_text = command["target"]
-    start, end = command.span("target")
-    kind_filter = None
-    # Preserve the full spoken name when ranking entity-only targets first.
-    # Related file: conversation.py.
-    if any(target.kind == "area" for target in targets) and (light := _LIGHT.fullmatch(target_text)):
-        if not light["area"]:
-            return Correction({"decision": "skipped", "reason": "intent_area_context"})
-        target_text = light["area"]
-        end = start + light.end("area")
-        kind_filter = "area"
-    input_text = target_text
-    target_text = _normalized(target_text)
-
-    scores: dict[tuple[str, str], tuple[int, str]] = {}
-    for target in targets:
-        if kind_filter and target.kind != kind_filter:
-            continue
-        for label in target.labels:
-            # Only text can be normalized. Related file: conversation.py.
-            if not isinstance(label, str):
-                continue
-            normalized = _normalized(label)
-            if not normalized or normalized == target_text:
-                if normalized:
-                    return Correction({"decision": "skipped", "reason": "exact_target"})
-                continue
-            key = (target.kind, target.identity)
-            score = _score(target_text, normalized)
-            if key not in scores or score > scores[key][0]:
-                scores[key] = (score, label)
-
-    if not scores:
-        return Correction({"decision": "skipped", "reason": "no_candidates"})
-    ranked = sorted(scores.items(), key=lambda item: item[1][0], reverse=True)
-    (kind, identity), (top, label) = ranked[0]
-    if kind == "area" and area_threshold is not None:
-        threshold = area_threshold
-    runner_up = ranked[1][1][0] if len(ranked) > 1 else 0
-    reason = "eligible"
-    if kind not in enabled:
-        reason = "category_disabled"
-    elif top < threshold:
-        reason = "below_threshold"
-    elif top - runner_up < _MIN_GAP:
-        reason = "ambiguous_target"
-    details = {
-        "decision": "candidate_only" if reason == "eligible" else "skipped",
-        "reason": reason,
-        "kind": kind,
-        "candidate_entity_id": identity if kind == "name" else None,
-        "candidates": len(ranked),
-        "input": input_text,
-        "top_candidates": [
-            {"name": candidate_label, "score": score}
-            for _, (score, candidate_label) in ranked[:3]
-        ],
-        "top": top,
-        "runner_up": runner_up,
-        "threshold": threshold,
-    }
-    candidate = text[:start] + label + text[end:] if reason == "eligible" else None
-    return Correction(details, candidate)

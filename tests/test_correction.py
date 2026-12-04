@@ -11,7 +11,13 @@ from homeassistant.helpers import intent
 
 from custom_components.smart_intent_agent import conversation as agent_module
 from custom_components.smart_intent_agent.conversation import KoreanIntentAgent
-from custom_components.smart_intent_agent.correction import Target, action_spacing_candidate, normalize_query_ending
+from custom_components.smart_intent_agent.correction import (
+    Target,
+    action_spacing_candidate,
+    normalize_query_ending,
+    normalize_timer_duration,
+    parse_korean_integer,
+)
 from custom_components.smart_intent_agent.settings import DEBUG, MASTER
 
 
@@ -39,6 +45,33 @@ class _ConversationInput:
 
 
 class SpacingTests(TestCase):
+    def test_composes_korean_integer_units(self):
+        for text, expected in (
+            ("다섯", 5), ("스무", 20), ("스물 다섯", 25), ("아흔아홉", 99),
+            ("십오", 15), ("백이십삼", 123), ("이천육", 2006), ("이만삼천사백오십육", 23456),
+            ("일억이만삼", 100020003), ("십십", None), ("오 점 오", None), ("스무하나", None), ("1 2", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_korean_integer(text), expected)
+
+    def test_normalizes_only_duration_groups_beside_timer(self):
+        for text, expected in (
+            ("타이머 오 분 설정", ("타이머 5분 설정", {}, {"minutes": 5})),
+            ("한 시간 이십 분 타이머 설정", ("1시간 20분 타이머 설정", {"hours": 1, "minutes": 20}, {})),
+            ("다섯 분 타이머에서 십오 초 늘려줘", ("5분 타이머에서 15초 늘려줘", {"minutes": 5}, {"seconds": 15})),
+            ("오번 주방 타이머 스물 다섯 분 줄여줘", ("오번 주방 타이머 25분 줄여줘", {}, {"minutes": 25})),
+            ("오후 다섯 시", None),
+            ("타이머 5분 설정", None),
+            ("타이머 오 분 십 분 설정", None),
+            ("오 분 뒤에 조명 켜줘", None),
+            ("타이머 마이너스 오 분 설정", None),
+            ("마이너스 오 분 타이머 설정", None),
+            ("영 점 오 분 타이머 설정", None),
+            ("이름이 오 분 타이머 설정", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_timer_duration(text), expected)
+
     def test_query_endings_preserve_scope_and_question_type(self):
         for original, expected in (
             ("어떤 커튼이 닫혀있니?", "어떤 커튼이 닫혀있어?"),
@@ -124,6 +157,47 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         previews = {original: before, fixed: after}
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
         return await self.agent._async_check_correction(_ConversationInput(original), self.local, allow_name=True)
+
+    async def test_timer_duration_retries_verified_intent_before_template_scan(self):
+        original = "다섯 분 타이머에서 십오 초 늘려 주세요"
+        fixed = "5분 타이머에서 15초 늘려줘"
+        preview = recognition("HassIncreaseTimer", {"start_minutes": 5, "seconds": 15})
+        self.local.async_debug_recognize = AsyncMock(
+            side_effect=lambda message: preview if message.text == fixed else None
+        )
+        miss = Mock(response_type=intent.IntentResponseType.ERROR,
+                    error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH, success_results=[], speech={})
+        miss.as_dict.return_value = {"response_type": "error", "data": {}}
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
+        with (
+            patch.object(agent_module.conversation, "async_converse", converse),
+            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+            patch.object(self.agent, "_async_action_spacing") as scan,
+        ):
+            outcome = await self.agent._async_handle_message(
+                _ConversationInput(original), SimpleNamespace(conversation_id="test")
+            )
+        scan.assert_not_called()
+        self.assertIs(outcome.response, hit)
+        self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], [original, fixed])
+
+    async def test_timer_preview_rejects_wrong_slots_or_delayed_commands(self):
+        original = "타이머 오 분 설정"
+        for intent_name, selected, expected in (
+            ("HassStartTimer", {"minutes": 5}, "타이머 5분 설정"),
+            ("HassStartTimer", {"minutes": 15}, None),
+            ("HassStartTimer", {"minutes": 5, "conversation_command": "조명 켜줘"}, None),
+            ("HassTurnOn", {"minutes": 5}, None),
+        ):
+            with self.subTest(intent_name=intent_name, selected=selected):
+                preview = recognition(intent_name, selected)
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: preview if message.text == "타이머 5분 설정" else None
+                )
+                corrected = await self.agent._async_preview_timer_duration(_ConversationInput(original), self.local)
+                self.assertEqual(corrected, expected)
 
     async def test_joined_request_is_previewed_and_dispatched_before_original(self):
         verified = recognition("HassSetPosition", {"name": "커튼", "position": 50},

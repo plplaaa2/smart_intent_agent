@@ -51,6 +51,14 @@ _QUERY_ENDING = re.compile(
 )
 _KNOW_QUERY = re.compile(r"(?:^|\s)(?:상태|온도|값)[가이은는]?\s+$")
 
+# Join or shorten a request ending without changing the preceding verb. Related file: conversation.py.
+_REQUEST_ENDING = re.compile(r"(?<=[가-힣])(?:[ \t]+줘|[ \t]*(?:주세요|줄래))(?=[.!?。！？]*\s*$)")
+
+
+def normalize_request_ending(text: str) -> str:
+    """Join a polite request ending to the preceding verb."""
+    return _REQUEST_ENDING.sub("줘", text)
+
 
 def normalize_query_ending(text: str) -> str:
     """Return a standard read-only question ending when its meaning is clear."""
@@ -61,6 +69,110 @@ def normalize_query_ending(text: str) -> str:
     if ending.group() == "아니" and not _KNOW_QUERY.search(prefix):
         return text
     return prefix + _QUERY_ENDINGS[ending.group()] + text[ending.end():]
+
+
+# Parse Korean integers and identify explicit timer durations. Related file: conversation.py.
+_SINO_DIGITS = {digit: value for value, digit in enumerate("영일이삼사오육칠팔구")}
+_SINO_DIGITS["공"] = 0
+_SINO_PLACES = {"십": 10, "백": 100, "천": 1000}
+_SINO_GROUPS = {"만": 10**4, "억": 10**8, "조": 10**12, "경": 10**16}
+_SINO_SECTION = re.compile(r"(?:[일이삼사오육칠팔구]?천)?(?:[일이삼사오육칠팔구]?백)?(?:[일이삼사오육칠팔구]?십)?[일이삼사오육칠팔구]?")
+_NATIVE_ONES = dict(zip("하나 둘 셋 넷 다섯 여섯 일곱 여덟 아홉".split(), range(1, 10), strict=True))
+_NATIVE_ONES.update({"한": 1, "두": 2, "세": 3, "네": 4, "석": 3, "넉": 4})
+_NATIVE_TENS = dict(zip("열 스물 서른 마흔 쉰 예순 일흔 여든 아흔".split(), range(10, 100, 10), strict=True))
+_NATIVE_TENS["스무"] = 20
+_DURATION_SLOTS = {"시간": "hours", "분": "minutes", "초": "seconds"}
+_DURATION_CHARACTERS = "".join(sorted(set("".join(
+    [*_SINO_DIGITS, *_SINO_PLACES, *_SINO_GROUPS, *_NATIVE_ONES, *_NATIVE_TENS],
+))))
+_DURATION_NUMBER = rf"(?:[0-9]{{1,20}}|[{_DURATION_CHARACTERS}](?:[ \t]?[{_DURATION_CHARACTERS}]){{0,31}})"
+_DURATION_PART = rf"{_DURATION_NUMBER}[ \t]*(?:시간|분|초)"
+_DURATION = re.compile(rf"(?P<number>{_DURATION_NUMBER})[ \t]*(?P<unit>시간|분|초)")
+_BEFORE_TIMER = re.compile(rf"(?<![가-힣0-9.+-]){_DURATION_PART}(?:[ \t]*{_DURATION_PART})*[ \t]*$")
+_AFTER_TIMER = re.compile(rf"[ \t]*{_DURATION_PART}(?:[ \t]*{_DURATION_PART})*")
+_TIMER_WORD = re.compile(r"(?<![가-힣])타이머(?:에서|를|는|에)?(?![가-힣])")
+_DURATION_PREFIX = re.compile(r"(?:[+−-]|(?:^|[ \t])(?:마이너스|점|이름(?:이|은)?))[ \t]*$")
+
+
+def _parse_sino_section(section: str) -> int:
+    value = 0
+    digit = 0
+    for character in section:
+        if character in _SINO_PLACES:
+            value += (digit or 1) * _SINO_PLACES[character]
+            digit = 0
+        else:
+            digit = _SINO_DIGITS[character]
+    return value + digit
+
+
+def parse_korean_integer(text: str) -> int | None:
+    """Parse standard Korean cardinal numbers, including compounded units."""
+    text = text.strip()
+    if text.isascii() and text.isdecimal() and len(text) <= 20:
+        return int(text)
+    text = text.replace(" ", "").replace("\t", "")
+    if text in _SINO_DIGITS:
+        return _SINO_DIGITS[text]
+    if text in _NATIVE_ONES:
+        return _NATIVE_ONES[text]
+    for stem, value in _NATIVE_TENS.items():
+        if text.startswith(stem):
+            remainder = text[len(stem):]
+            if not remainder:
+                return value
+            if stem != "스무" and remainder in _NATIVE_ONES:
+                return value + _NATIVE_ONES[remainder]
+            return None
+
+    groups = re.split(r"([만억조경])", text)
+    total = 0
+    previous = float("inf")
+    for index in range(0, len(groups), 2):
+        section = groups[index]
+        if not _SINO_SECTION.fullmatch(section):
+            return None
+        if index == len(groups) - 1:
+            return total + _parse_sino_section(section) if section or total else None
+        group = _SINO_GROUPS[groups[index + 1]]
+        if group >= previous or (not section and index):
+            return None
+        total += (_parse_sino_section(section) or 1) * group
+        previous = group
+    return None
+
+
+def normalize_timer_duration(text: str) -> tuple[str, dict[str, int], dict[str, int]] | None:
+    """Normalize duration groups immediately beside the explicit timer keyword."""
+    timers = list(_TIMER_WORD.finditer(text))
+    if len(timers) != 1:
+        return None
+    timer = timers[0]
+    before = _BEFORE_TIMER.search(text, 0, timer.start())
+    after = _AFTER_TIMER.match(text, timer.end())
+    if before is not None and _DURATION_PREFIX.search(text, 0, before.start()):
+        return None
+    replacements: list[tuple[int, int, str]] = []
+    durations: list[dict[str, int]] = []
+    for group in (before, after):
+        values: dict[str, int] = {}
+        durations.append(values)
+        if group is None:
+            continue
+        for duration in _DURATION.finditer(text, group.start(), group.end()):
+            number = duration["number"]
+            value = parse_korean_integer(number)
+            unit = _DURATION_SLOTS[duration["unit"]]
+            if value is None or unit in values:
+                return None
+            values[unit] = value
+            if not number.isascii():
+                replacements.append((duration.start(), duration.end(), f"{value}{duration['unit']}"))
+    if not replacements:
+        return None
+    for start, end, replacement in reversed(replacements):
+        text = text[:start] + replacement + text[end:]
+    return text, durations[0], durations[1]
 
 
 def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None, str | None, str]:

@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from functools import partial
-import re
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation.default_agent import DefaultAgent
@@ -24,6 +23,8 @@ from .correction import (
     exact_state_candidate,
     name_slot_candidate,
     normalize_query_ending,
+    normalize_request_ending,
+    normalize_timer_duration,
     spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
@@ -269,6 +270,17 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             user_input, agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
+        # Validate numeric timer slots before the expensive template scan. Related file: correction.py.
+        if (
+            options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+            and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
+            and isinstance(default_agent, DefaultAgent)
+        ):
+            corrected_timer = await self._async_preview_timer_duration(local_input, default_agent)
+            if corrected_timer is not None:
+                timer_result = await traced_converse(text=corrected_timer, stage="local_timer_duration")
+                return await finish_local(timer_result, "local_timer_duration")
+
         # Check spacing on a local error. Only recognition errors can be retried safely.
         # Related file: correction.py.
         if spacing_enabled and isinstance(default_agent, DefaultAgent):
@@ -416,11 +428,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
     # Preview the normalized request before dispatch and preserve existing scope. Related file: correction.py.
     async def _async_preview_normalized_request(self, user_input: conversation.ConversationInput) -> str | None:
-        corrected = re.sub(
-            r"(?<=[가-힣])(?:[ \t]+줘|[ \t]*(?:주세요|줄래))(?=[.!?。！？]*\s*$)",
-            "줘",
-            user_input.text,
-        )
+        corrected = normalize_request_ending(user_input.text)
         query_ending = corrected == user_input.text
         if query_ending:
             corrected = normalize_query_ending(user_input.text)
@@ -451,6 +459,43 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
         original = await agent.async_debug_recognize(local_input) or {}
         if original and not _preserves_action_spacing_scope(original, preview):
+            return None
+        return corrected
+
+    # Keep timer selector slots separate from the changed duration. Related file: correction.py.
+    async def _async_preview_timer_duration(
+        self, user_input: conversation.ConversationInput, agent: DefaultAgent,
+    ) -> str | None:
+        candidate = normalize_timer_duration(user_input.text)
+        if candidate is None:
+            return None
+        corrected, before, after = candidate
+        if self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING]):
+            corrected = normalize_request_ending(corrected)
+        preview = await agent.async_debug_recognize(replace(user_input, text=corrected)) or {}
+        intent_name = preview.get("intent", {}).get("name")
+        if (
+            intent_name not in {"HassStartTimer", "HassIncreaseTimer", "HassDecreaseTimer"}
+            or not preview.get("match")
+            or preview.get("unmatched_slots")
+        ):
+            return None
+
+        values = _slot_values(preview)
+        if "conversation_command" in values:
+            return None
+        units = {"hours", "minutes", "seconds"}
+        duration = {unit: values[unit] for unit in units if unit in values}
+        selector = {unit: values[f"start_{unit}"] for unit in units if f"start_{unit}" in values}
+        expected_selector = before if before and after else {}
+        if duration != (after or before) or selector != expected_selector or not any(duration.values()):
+            return None
+
+        original = await agent.async_debug_recognize(user_input) or {}
+        if original and (
+            original.get("intent") not in (None, preview.get("intent"))
+            or any(values.get(key) != value for key, value in _slot_values(original).items())
+        ):
             return None
         return corrected
 

@@ -20,6 +20,48 @@ _SPACING_COMMAND = re.compile(
 # Build one exact state query for an exposed entity. Related file: conversation.py.
 _STATE_QUESTION = re.compile(r"(?P<name>.+?)\s+어때(?:요)?[?？.!。]?$")
 
+# Normalize only documented query endings without changing question scope. Related file: conversation.py.
+_QUERY_ENDINGS = {
+    "있니": "있어",
+    "있나요": "있어",
+    "아니": "알아",
+    "알어": "알아",
+    "어떠니": "어때",
+    "어때요": "어때",
+    "어떤가요": "어때",
+    "몇이니": "몇이야",
+    "몇 도니": "몇 도야",
+    "몇도니": "몇 도야",
+    "몇도야": "몇 도야",
+    "몇 시지": "몇 시야",
+    "몇 시니": "몇 시야",
+    "몇 시인가요": "몇 시야",
+    "몇시야": "몇 시야",
+    "며칠이지": "며칠이야",
+    "며칠이니": "며칠이야",
+    "며칠인가요": "며칠이야",
+    "얼마니": "얼마야",
+    "얼마나 남았나요": "얼마 남았어",
+    "얼마 남았나요": "얼마 남았어",
+}
+_QUERY_ENDING = re.compile(
+    r"(?:있니|있나요|(?<![가-힣])(?:"
+    + "|".join(re.escape(ending) for ending in _QUERY_ENDINGS if ending not in {"있니", "있나요"})
+    + r"))(?=[.!?。！？]*\s*$)"
+)
+_KNOW_QUERY = re.compile(r"(?:^|\s)(?:상태|온도|값)[가이은는]?\s+$")
+
+
+def normalize_query_ending(text: str) -> str:
+    """Return a standard read-only question ending when its meaning is clear."""
+    ending = _QUERY_ENDING.search(text)
+    if ending is None:
+        return text
+    prefix = text[:ending.start()]
+    if ending.group() == "아니" and not _KNOW_QUERY.search(prefix):
+        return text
+    return prefix + _QUERY_ENDINGS[ending.group()] + text[ending.end():]
+
 
 def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None, str | None, str]:
     """Resolve a single entity and use a standard state-query sentence."""

@@ -11,7 +11,7 @@ from homeassistant.helpers import intent
 
 from custom_components.smart_intent_agent import conversation as agent_module
 from custom_components.smart_intent_agent.conversation import KoreanIntentAgent
-from custom_components.smart_intent_agent.correction import Target, action_spacing_candidate
+from custom_components.smart_intent_agent.correction import Target, action_spacing_candidate, normalize_query_ending
 from custom_components.smart_intent_agent.settings import DEBUG, MASTER
 
 
@@ -39,6 +39,25 @@ class _ConversationInput:
 
 
 class SpacingTests(TestCase):
+    def test_query_endings_preserve_scope_and_question_type(self):
+        for original, expected in (
+            ("어떤 커튼이 닫혀있니?", "어떤 커튼이 닫혀있어?"),
+            ("커튼이 몇 개 열려 있나요?", "커튼이 몇 개 열려 있어?"),
+            ("커튼 상태 아니?", "커튼 상태 알아?"),
+            ("커튼 상태 알어?", "커튼 상태 알아?"),
+            ("거실 조명 상태 어떤가요?", "거실 조명 상태 어때?"),
+            ("센서 값 몇이니?", "센서 값 몇이야?"),
+            ("거실 온도 몇도니?", "거실 온도 몇 도야?"),
+            ("지금 몇시야?", "지금 몇 시야?"),
+            ("오늘 며칠인가요?", "오늘 며칠이야?"),
+            ("거실 온도 얼마니?", "거실 온도 얼마야?"),
+            ("5분 타이머 얼마나 남았나요?", "5분 타이머 얼마 남았어?"),
+            ("아니?", "아니?"),
+            ("얼마나 많은 커튼이 열려 있어?", "얼마나 많은 커튼이 열려 있어?"),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual(normalize_query_ending(original), expected)
+
     def test_literal_spacing_preserves_the_name(self):
         definition = Intents.from_dict({
             "language": "ko",
@@ -151,8 +170,25 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                     side_effect=lambda message: preview if message.text == expected else None
                 )
                 with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
-                    corrected = await self.agent._async_preview_joined_request(_ConversationInput(original))
+                    corrected = await self.agent._async_preview_normalized_request(_ConversationInput(original))
                 self.assertEqual(corrected, expected)
+
+    async def test_query_ending_allows_negative_answers_and_requires_read_only_intent(self):
+        original = "커튼 닫혀 있니?"
+        corrected = "커튼 닫혀 있어?"
+        for intent_name, targets, expected in (
+            ("HassGetState", {"cover.curtain": False}, corrected),
+            ("HassGetState", {}, None),
+            ("HassTurnOff", {"cover.curtain": True}, None),
+        ):
+            with self.subTest(intent_name=intent_name, targets=targets):
+                preview = recognition(intent_name, {"name": "커튼", "state": "closed"}, targets=targets)
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: preview if message.text == corrected else None
+                )
+                with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
+                    outcome = await self.agent._async_preview_normalized_request(_ConversationInput(original))
+                self.assertEqual(outcome, expected)
 
     async def test_area_accepts_entity_ids_only_and_rejects_out_of_area_targets(self):
         before = recognition("HassTurnOn", {"domain": "light"}, unmatched={"area": "거실ㄹ"})
@@ -288,7 +324,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         hit.speech = {}
         converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
         with (
-            patch.object(self.agent, "_async_preview_joined_request", return_value=None),
+            patch.object(self.agent, "_async_preview_normalized_request", return_value=None),
             patch.object(agent_module.conversation, "async_converse", converse),
             patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
         ):

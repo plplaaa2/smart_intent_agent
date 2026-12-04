@@ -23,6 +23,7 @@ from .correction import (
     area_candidate,
     exact_state_candidate,
     name_slot_candidate,
+    normalize_query_ending,
     spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
@@ -245,7 +246,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             SPACING, SWITCH_DEFAULTS[SPACING]
         )
         if spacing_enabled:
-            corrected = await self._async_preview_joined_request(
+            corrected = await self._async_preview_normalized_request(
                 replace(user_input, conversation_id=chat_log.conversation_id),
             )
             if corrected is not None:
@@ -413,13 +414,16 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         return await finish_local(result, "local", {**(correction_debug or {}), **spacing_debug})
 
-    # Preview the joined request before dispatch and preserve existing scope. Related file: correction.py.
-    async def _async_preview_joined_request(self, user_input: conversation.ConversationInput) -> str | None:
+    # Preview the normalized request before dispatch and preserve existing scope. Related file: correction.py.
+    async def _async_preview_normalized_request(self, user_input: conversation.ConversationInput) -> str | None:
         corrected = re.sub(
             r"(?<=[가-힣])(?:[ \t]+줘|[ \t]*(?:주세요|줄래))(?=[.!?。！？]*\s*$)",
             "줘",
             user_input.text,
         )
+        query_ending = corrected == user_input.text
+        if query_ending:
+            corrected = normalize_query_ending(user_input.text)
         if corrected == user_input.text:
             return None
 
@@ -431,8 +435,18 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         intent_name = preview.get("intent", {}).get("name")
         if not intent_name or not preview.get("match") or preview.get("unmatched_slots"):
             return None
-        matched_target = any(target.get("matched") is True for target in preview.get("targets", {}).values())
-        if not matched_target and intent_name not in {"HassGetCurrentDate", "HassGetCurrentTime", "HassGetWeather"}:
+        targets = preview.get("targets", {})
+        if intent_name == "HassGetState":
+            # A resolved entity can give a negative answer to a state query.
+            valid_target = bool(targets)
+        elif intent_name in {
+            "HassClimateGetTemperature", "HassGetCurrentDate", "HassGetCurrentTime",
+            "HassGetWeather", "HassTimerStatus",
+        }:
+            valid_target = True
+        else:
+            valid_target = not query_ending and any(target.get("matched") is True for target in targets.values())
+        if not valid_target:
             return None
 
         original = await agent.async_debug_recognize(local_input) or {}

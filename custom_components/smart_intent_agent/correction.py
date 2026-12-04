@@ -124,6 +124,30 @@ _AFTER_TIMER = re.compile(rf"[ \t]*{_DURATION_PART}(?:[ \t]*{_DURATION_PART})*")
 _TIMER_WORD = re.compile(r"(?<![가-힣])타이머(?:에서|를|는|에)?(?![가-힣])")
 _DURATION_PREFIX = re.compile(r"(?:[+−-]|(?:^|[ \t])(?:마이너스|점|이름(?:이|은)?))[ \t]*$")
 
+# Recognize timer operations at the end of an explicit timer request. Related file: conversation.py.
+_TIMER_ACTIONS = {
+    "HassStartTimer": ("설정", "설정해", "맞춰", "시작", "시작해", "걸어"),
+    "HassCancelTimer": ("취소", "취소해", "삭제", "삭제해", "없애", "종료", "종료해"),
+    "HassPauseTimer": ("일시정지", "일시 정지", "일시정지해", "일시 정지해", "멈춰", "정지", "정지해"),
+    "HassUnpauseTimer": ("다시 시작", "다시 시작해", "재개", "재개해", "계속", "계속해"),
+    "HassIncreaseTimer": ("늘려",),
+    "HassDecreaseTimer": ("줄여",),
+    "HassTimerStatus": (
+        "얼마나 남았어", "얼마 남았어", "얼마나 남았나요", "얼마 남았나요", "남은 시간 알려",
+        "상태", "확인", "어때", "어때요", "어떠니", "어떤가요",
+    ),
+}
+_TIMER_INTENTS = {action: intent for intent, actions in _TIMER_ACTIONS.items() for action in actions}
+TIMER_CONTROL_INTENTS = _TIMER_ACTIONS.keys() - {"HassTimerStatus"} | {"HassCancelAllTimers"}
+_TIMER_ACTION = re.compile(
+    r"(?<![가-힣])(" + "|".join(re.escape(action) for action in _TIMER_INTENTS)
+    + r")(?:[ \t]*(?:줘|주세요|줄래))?(?=[.!?。！？]*\s*$)"
+)
+_JOINED_TIMER_END = re.compile(r"(?<![가-힣])타이머(?=종료(?:해)?(?:[ \t]*(?:줘|주세요|줄래))?[.!。！]*\s*$)")
+_ALL_TIMERS_PREFIX = re.compile(r"^\s*(?:내[ \t]+)?(?:모든|전체)[ \t]+")
+_ALL_TIMERS_SUFFIX = re.compile(r"[ \t]+(?:전부|모두|전체)[ \t]+")
+_TIMER_CHANGES = {"HassIncreaseTimer", "HassDecreaseTimer"}
+
 
 def _parse_sino_section(section: str) -> int:
     value = 0
@@ -173,7 +197,10 @@ def parse_korean_integer(text: str) -> int | None:
     return None
 
 
-def normalize_timer_duration(text: str) -> tuple[str, dict[str, int], dict[str, int]] | None:
+# Parse both duration groups even when the spelling needs no replacement. Related file: conversation.py.
+def normalize_timer_duration(
+    text: str, *, include_unchanged: bool = False,
+) -> tuple[str, dict[str, int], dict[str, int]] | None:
     """Normalize duration groups immediately beside the explicit timer keyword."""
     timers = list(_TIMER_WORD.finditer(text))
     if len(timers) != 1:
@@ -199,11 +226,91 @@ def normalize_timer_duration(text: str) -> tuple[str, dict[str, int], dict[str, 
             values[unit] = value
             if not number.isascii():
                 replacements.append((duration.start(), duration.end(), f"{value}{duration['unit']}"))
-    if not replacements:
+    if not replacements and not include_unchanged:
         return None
     for start, end, replacement in reversed(replacements):
         text = text[:start] + replacement + text[end:]
     return text, durations[0], durations[1]
+
+
+# Carry the intended operation and separate timer amounts into the preview. Related file: conversation.py.
+@dataclass(frozen=True)
+class TimerCorrection:
+    intent: str
+    candidates: tuple[str, ...]
+    duration: dict[str, int]
+    selector: dict[str, int]
+    status_selector_text: str | None = None
+
+
+def timer_request_correction(text: str, *, correct_action: bool) -> TimerCorrection | None:
+    """Compose corrections for an explicit timer request and identify its expected slots."""
+    base = _JOINED_TIMER_END.sub("타이머 ", text) if correct_action else text
+    timers = list(_TIMER_WORD.finditer(base))
+    if len(timers) != 1:
+        return None
+    timer = timers[0]
+    action = _TIMER_ACTION.search(base, timer.end())
+    if action:
+        verb = action[1]
+        intent = _TIMER_INTENTS[verb]
+        after_timer = base[timer.end():action.start()]
+        trailing_all = _ALL_TIMERS_SUFFIX.fullmatch(after_timer)
+        if intent == "HassCancelTimer" and (
+            _ALL_TIMERS_PREFIX.match(base[:timer.start()]) or trailing_all
+        ):
+            intent = "HassCancelAllTimers"
+        if verb in {"종료", "종료해"}:
+            if (
+                not correct_action or (after_timer.strip() and not trailing_all)
+                or base[action.end():].lstrip().startswith(("?", "？"))
+            ):
+                return None
+            prefix = base[:action.start()]
+            if timer[0] == "타이머를":
+                prefix = base[:timer.end() - 1] + after_timer
+            base = prefix + "취소" + base[action.end():]
+    elif not base[timer.end():].strip(" \t.!。！"):
+        intent = "HassStartTimer"
+    else:
+        return None
+
+    parsed = normalize_timer_duration(base, include_unchanged=True)
+    if parsed is None:
+        return None
+    normalized, before, after = parsed
+    duration: dict[str, int] = {}
+    selector: dict[str, int] = {}
+    if intent == "HassStartTimer":
+        if (before and after) or not any((after or before).values()):
+            return None
+        duration = after or before
+    elif intent in _TIMER_CHANGES:
+        if not any((after or before).values()):
+            return None
+        duration, selector = (after, before) if after else (before, {})
+    elif not after:
+        selector = before
+    else:
+        # A phrase after 'timer' can be its name, so keep its original spelling.
+        normalized = base
+
+    candidates: list[str] = []
+    if correct_action:
+        candidates.extend(candidate for candidate, _ in request_ending_candidates(normalized))
+        query = normalize_query_ending(normalized)
+        if intent == "HassTimerStatus" and query != normalized:
+            candidates.append(query)
+    candidates.append(normalized)
+    status_selector = None
+    if intent == "HassTimerStatus" and selector:
+        spoken_selector = _BEFORE_TIMER.search(base, 0, timer.start())
+        if spoken_selector:
+            status_selector = spoken_selector[0].strip()
+    return TimerCorrection(
+        intent, tuple(candidate for candidate in dict.fromkeys(candidates) if candidate != text),
+        duration, selector, status_selector,
+    )
 
 
 def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None, str | None, str]:

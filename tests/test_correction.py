@@ -16,6 +16,7 @@ from custom_components.smart_intent_agent.correction import (
     normalize_timer_duration,
     parse_korean_integer,
     request_ending_candidates,
+    timer_request_correction,
 )
 from custom_components.smart_intent_agent.settings import AREA, DEBUG, MASTER, NAME, SPACING
 
@@ -102,6 +103,11 @@ class SpacingTests(TestCase):
             with self.subTest(original=original):
                 self.assertEqual(normalize_query_ending(original), expected)
 
+    def test_timer_end_alias_requires_an_explicit_timer_cancel_request(self):
+        for text in ("타이머 종료?", "타이머 오 분 뒤 조명 종료", "오디오 종료", "타이머 종료 타이머 종료"):
+            with self.subTest(text=text):
+                self.assertIsNone(timer_request_correction(text, correct_action=True))
+
 
 
 class CorrectionTests(IsolatedAsyncioTestCase):
@@ -140,28 +146,50 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
         return await self.agent._async_check_correction(_ConversationInput(original), self.local)
 
-    async def test_timer_duration_retries_verified_intent(self):
-        original = "다섯 분 타이머에서 십오 초 늘려 주세요"
-        fixed = "5분 타이머에서 15초 늘려줘"
-        preview = recognition("HassIncreaseTimer", {"start_minutes": 5, "seconds": 15})
-        self.local.async_debug_recognize = AsyncMock(
-            side_effect=lambda message: preview if message.text == fixed else None
-        )
-        miss = Mock(response_type=intent.IntentResponseType.ERROR,
-                    error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH, success_results=[], speech={})
-        miss.as_dict.return_value = {"response_type": "error", "data": {}}
+    async def test_timer_corrections_dispatch_verified_intent_first(self):
         hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
         hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
-        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
-        with (
-            patch.object(agent_module.conversation, "async_converse", converse),
-            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+        for original, fixed, operation, slots, raw_slots in (
+            ("타이머 오 분 설정", "타이머 5분 설정", "HassStartTimer", {"minutes": 5}, {"minutes": 5}),
+            ("타이머 5분 설정해 줘", "타이머 5분 설정해", "HassStartTimer", {"minutes": 5}, None),
+            ("타이머 취소해 줘", "타이머 취소해", "HassCancelTimer", {}, None),
+            ("타이머종료", "타이머 취소", "HassCancelTimer", {}, None),
+            ("타이머 종료해 줘", "타이머 취소", "HassCancelTimer", {}, None),
+            ("타이머를 종료", "타이머 취소", "HassCancelTimer", {}, None),
+            ("오 분 타이머 취소해 줘", "5분 타이머 취소해", "HassCancelTimer", {"start_minutes": 5}, None),
+            ("모든 타이머 취소해 줘", "모든 타이머 취소해", "HassCancelAllTimers", {}, None),
+            ("모든 타이머 종료", "모든 타이머 취소", "HassCancelAllTimers", {}, None),
+            ("타이머 모두 종료", "타이머 모두 취소", "HassCancelAllTimers", {}, None),
+            ("타이머 멈춰 줘", "타이머 멈춰", "HassPauseTimer", {}, None),
+            ("오 분 타이머 일시정지해 줘", "5분 타이머 일시정지해줘", "HassPauseTimer", {"start_minutes": 5}, None),
+            ("타이머 재개해 줘", "타이머 재개해", "HassUnpauseTimer", {}, None),
+            ("차 우림 타이머 재개해 줘", "차 우림 타이머 재개해줘", "HassUnpauseTimer", {"name": "차 우림"}, None),
+            ("오 분 타이머 다시 시작해 줘", "5분 타이머 다시 시작해줘", "HassUnpauseTimer", {"start_minutes": 5}, None),
+            ("타이머를 오 분 늘려 줘", "타이머를 5분 늘려줘", "HassIncreaseTimer", {"minutes": 5}, None),
+            ("타이머를 5분 늘려 줘", "타이머를 5분 늘려줘", "HassIncreaseTimer", {"minutes": 5}, None),
+            ("다섯 분 타이머에서 십오 초 줄여 줘", "5분 타이머에서 15초 줄여줘", "HassDecreaseTimer",
+             {"start_minutes": 5, "seconds": 15}, None),
+            ("타이머를 15초 줄여 줘", "타이머를 15초 줄여줘", "HassDecreaseTimer", {"seconds": 15}, None),
+            ("타이머 얼마 남았나요", "타이머 얼마 남았어", "HassTimerStatus", {}, None),
+            ("다섯 분 타이머 얼마나 남았어", "5분 타이머 얼마나 남았어", "HassTimerStatus",
+             {"start_minutes": 5}, {"name": "다섯 분"}),
         ):
-            outcome = await self.agent._async_handle_message(
-                _ConversationInput(original), SimpleNamespace(conversation_id="test")
-            )
-        self.assertIs(outcome.response, hit)
-        self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], [original, fixed])
+            with self.subTest(original=original):
+                previews = {fixed: recognition(operation, slots)}
+                if raw_slots is not None:
+                    previews[original] = recognition(operation, raw_slots)
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    outcome = await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                self.assertIs(outcome.response, hit)
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], fixed)
 
     async def test_timer_preview_rejects_wrong_slots_or_delayed_commands(self):
         original = "타이머 오 분 설정"
@@ -176,8 +204,52 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 self.local.async_debug_recognize = AsyncMock(
                     side_effect=lambda message: preview if message.text == "타이머 5분 설정" else None
                 )
-                corrected = await self.agent._async_preview_timer_duration(_ConversationInput(original), self.local)
+                timer = timer_request_correction(original, correct_action=True)
+                corrected = await self.agent._async_preview_timer_request(_ConversationInput(original), self.local, timer)
                 self.assertEqual(corrected, expected)
+
+    async def test_timer_preview_keeps_operation_and_scope(self):
+        for original, fixed, raw, preview in (
+            ("타이머 종료", "타이머 취소", None, recognition("HassCancelAllTimers", {})),
+            ("타이머 모두 종료", "타이머 모두 취소", None, recognition("HassCancelTimer", {})),
+            ("오 분 타이머 취소해 줘", "5분 타이머 취소해", recognition("HassCancelTimer", {"name": "오 분"}),
+             recognition("HassCancelTimer", {"start_minutes": 5})),
+            ("다섯 분 타이머에서 십오 초 줄여 줘", "5분 타이머에서 15초 줄여줘", None,
+             recognition("HassDecreaseTimer", {"start_minutes": 15, "seconds": 5})),
+            ("차 우림 타이머 재개해 줘", "차 우림 타이머 재개해줘", recognition("HassUnpauseTimer", {"name": "차 우림"}),
+             recognition("HassUnpauseTimer", {"name": "운동"})),
+            ("거실 타이머 재개해 줘", "거실 타이머 재개해줘", recognition("HassUnpauseTimer", {"area": "거실"}),
+             recognition("HassUnpauseTimer", {"area": "주방"})),
+            ("타이머 종료", "타이머 취소", {"match": True, "source": "trigger"}, recognition("HassCancelTimer", {})),
+        ):
+            with self.subTest(original=original, preview=preview):
+                previews = {original: raw, fixed: preview}
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                timer = timer_request_correction(original, correct_action=True)
+                corrected = await self.agent._async_preview_timer_request(_ConversationInput(original), self.local, timer)
+                self.assertIsNone(corrected)
+
+    async def test_timer_correction_respects_settings(self):
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for options, original, expected in (
+            ({MASTER: True, SPACING: False}, "타이머종료", "타이머종료"),
+            ({MASTER: True, SPACING: False}, "타이머 오 분 설정", "타이머 5분 설정"),
+            ({MASTER: False}, "타이머 오 분 설정", "타이머 오 분 설정"),
+        ):
+            with self.subTest(options=options, original=original):
+                self.agent.entry.options = options
+                previews = {"타이머 취소": recognition("HassCancelTimer", {}),
+                            "타이머 5분 설정": recognition("HassStartTimer", {"minutes": 5})}
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(_ConversationInput(original), SimpleNamespace(conversation_id="test"))
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
 
     async def test_joined_request_is_previewed_and_dispatched_before_original(self):
         self.agent.entry.options[NAME] = False

@@ -17,13 +17,15 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .correction import (
+    TIMER_CONTROL_INTENTS,
     Target,
+    TimerCorrection,
     area_candidate,
     exact_state_candidate,
     name_slot_candidate,
     normalize_query_ending,
-    normalize_timer_duration,
     request_ending_candidates,
+    timer_request_correction,
 )
 from .fallback import async_fallback_agents, is_weather_query
 from .settings import (
@@ -250,29 +252,38 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         )
         correction_debug = None
         if isinstance(default_agent, DefaultAgent):
-            original = None
-            if options.get(NAME, SWITCH_DEFAULTS[NAME]) or options.get(AREA, SWITCH_DEFAULTS[AREA]):
-                original = await default_agent.async_debug_recognize(local_input) or {}
-                correction_debug = await self._async_check_correction(
-                    local_input, default_agent, original=original,
-                )
-            if correction_debug is not None:
-                steps.append({"stage": "similarity", "result": correction_debug})
-                if correction_debug.get("verified_entity") or correction_debug.get("verified_area"):
-                    corrected = correction_debug.get("corrected_text")
-                    if isinstance(corrected, str):
-                        result = await traced_converse(text=corrected, stage="local_correction_first")
-                        self._add_correction_debug(result.response, correction_debug)
-                        return await finish_local(result, "local_correction_first", correction_debug)
-            # Keep an unverified entity correction from becoming an area action. Related file: correction.py.
-            name_candidate = correction_debug and correction_debug.get("candidate_entity_id")
-            if options.get(SPACING, SWITCH_DEFAULTS[SPACING]) and not name_candidate:
-                corrected = await self._async_preview_normalized_request(
-                    local_input, agent=default_agent, original=original,
-                )
+            timer = timer_request_correction(
+                local_input.text, correct_action=options.get(SPACING, SWITCH_DEFAULTS[SPACING]),
+            )
+            if timer is not None:
+                corrected = await self._async_preview_timer_request(local_input, default_agent, timer)
                 if corrected is not None:
-                    result = await traced_converse(text=corrected, stage="local_spacing_first")
-                    return await finish_local(result, "local_spacing_first")
+                    result = await traced_converse(text=corrected, stage="local_timer_correction_first")
+                    return await finish_local(result, "local_timer_correction_first")
+            else:
+                original = None
+                if options.get(NAME, SWITCH_DEFAULTS[NAME]) or options.get(AREA, SWITCH_DEFAULTS[AREA]):
+                    original = await default_agent.async_debug_recognize(local_input) or {}
+                    correction_debug = await self._async_check_correction(
+                        local_input, default_agent, original=original,
+                    )
+                if correction_debug is not None:
+                    steps.append({"stage": "similarity", "result": correction_debug})
+                    if correction_debug.get("verified_entity") or correction_debug.get("verified_area"):
+                        corrected = correction_debug.get("corrected_text")
+                        if isinstance(corrected, str):
+                            result = await traced_converse(text=corrected, stage="local_correction_first")
+                            self._add_correction_debug(result.response, correction_debug)
+                            return await finish_local(result, "local_correction_first", correction_debug)
+                # Keep an unverified entity correction from becoming an area action. Related file: correction.py.
+                name_candidate = correction_debug and correction_debug.get("candidate_entity_id")
+                if options.get(SPACING, SWITCH_DEFAULTS[SPACING]) and not name_candidate:
+                    corrected = await self._async_preview_normalized_request(
+                        local_input, agent=default_agent, original=original,
+                    )
+                    if corrected is not None:
+                        result = await traced_converse(text=corrected, stage="local_spacing_first")
+                        return await finish_local(result, "local_spacing_first")
 
         result = await traced_converse(text=user_input.text, stage="local_original")
         if correction_debug is not None:
@@ -283,13 +294,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH
         ):
             return await finish_local(result, "local", correction_debug)
-
-        # Recover explicit timer durations after a recognition miss. Related file: correction.py.
-        if isinstance(default_agent, DefaultAgent):
-            corrected_timer = await self._async_preview_timer_duration(local_input, default_agent)
-            if corrected_timer is not None:
-                timer_result = await traced_converse(text=corrected_timer, stage="local_timer_duration")
-                return await finish_local(timer_result, "local_timer_duration")
 
         # Recover an exact state query after a recognition miss.
         # Related file: correction.py.
@@ -353,6 +357,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             intent_name = preview.get("intent", {}).get("name")
             if (
                 not intent_name or not preview.get("match") or preview.get("unmatched_slots")
+                or intent_name in TIMER_CONTROL_INTENTS
                 or (expected is not None and intent_name not in expected)
             ):
                 continue
@@ -365,10 +370,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 "HassGetWeather", "HassTimerStatus",
             }:
                 valid_target = True
-            elif expected is not None and intent_name in {
-                "HassStartTimer", "HassPauseTimer", "HassUnpauseTimer", "HassCancelTimer", "HassCancelAllTimers",
-            }:
-                valid_target = "conversation_command" not in _slot_values(preview)
             elif intent_name == "HassShoppingListAddItem" and not query_ending:
                 # The default shopping list has an item slot without an entity target.
                 item = _slot_values(preview).get("item")
@@ -384,44 +385,42 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 return corrected
         return None
 
-    # Keep timer selector slots separate from the changed duration. Related file: correction.py.
-    async def _async_preview_timer_duration(
-        self, user_input: conversation.ConversationInput, agent: DefaultAgent,
+    # Verify timer scope and duration slots before dispatch. Related file: correction.py.
+    async def _async_preview_timer_request(
+        self, user_input: conversation.ConversationInput, agent: DefaultAgent, timer: TimerCorrection,
     ) -> str | None:
-        candidate = normalize_timer_duration(user_input.text)
-        if candidate is None:
+        if not timer.candidates:
             return None
-        corrected, before, after = candidate
-        candidates = []
-        if self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING]):
-            candidates = request_ending_candidates(corrected)
-        candidates.append((corrected, None))
+        original = await agent.async_debug_recognize(user_input) or {}
+        original_intent = original.get("intent", {}).get("name")
+        if (
+            original_intent not in (None, timer.intent)
+            or (original_intent is None and original.get("match"))
+            or original.get("unmatched_slots", {}).keys() & {"name", "area"}
+        ):
+            return None
+
+        original_values = _slot_values(original)
+        if timer.status_selector_text and original_values.get("name") == timer.status_selector_text:
+            # Treat a spoken duration as a selector when checking remaining time.
+            original_values.pop("name")
         units = {"hours", "minutes", "seconds"}
-        expected_selector = before if before and after else {}
-        original = None
-        for text, expected in candidates:
+        for text in timer.candidates:
             preview = await agent.async_debug_recognize(replace(user_input, text=text)) or {}
-            intent_name = preview.get("intent", {}).get("name")
             if (
-                intent_name not in {"HassStartTimer", "HassIncreaseTimer", "HassDecreaseTimer"}
+                preview.get("intent", {}).get("name") != timer.intent
                 or not preview.get("match") or preview.get("unmatched_slots")
-                or (expected is not None and intent_name not in expected)
             ):
                 continue
 
             values = _slot_values(preview)
-            if "conversation_command" in values:
+            if "conversation_command" in values or (timer.selector and "name" in values):
                 continue
             duration = {unit: values[unit] for unit in units if unit in values}
             selector = {unit: values[f"start_{unit}"] for unit in units if f"start_{unit}" in values}
-            if duration != (after or before) or selector != expected_selector or not any(duration.values()):
-                continue
-
-            if original is None:
-                original = await agent.async_debug_recognize(user_input) or {}
             if (
-                original.get("intent") in (None, preview.get("intent"))
-                and all(values.get(key) == value for key, value in _slot_values(original).items())
+                duration == timer.duration and selector == timer.selector
+                and all(values.get(key) == value for key, value in original_values.items())
             ):
                 return text
         return None

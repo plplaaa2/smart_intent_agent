@@ -40,10 +40,10 @@ DISABLED = "disabled"
 
 # Use Korean form labels without a translation bundle. Related file: settings.py.
 _SWITCH_FIELDS = {
-    MASTER: "STT 자동 보정",
-    SPACING: "띄어쓰기 보정",
-    AREA: "영역 이름 보정",
-    NAME: "기기 이름 보정",
+    MASTER: "STT 자동 교정",
+    SPACING: "띄어쓰기 교정",
+    AREA: "영역 이름 교정",
+    NAME: "기기 이름 교정",
 }
 _SCORE_FIELDS = {
     AREA_THRESHOLD: "영역 이름 최소 유사도",
@@ -53,7 +53,7 @@ _FALLBACK_FIELD = "LLM 폴백 에이전트"
 _DEBUG_FIELD = "상세 디버그"
 _LLM_FIRST_FIELD = "LLM 우선 사용"
 _LLM_FIRST_QUERIES_FIELD = "LLM 우선 조회 항목"
-_CORRECTION_SECTION = "보정 세부 설정"
+_CORRECTION_SECTION = "교정 세부 설정"
 _LLM_SECTION = "LLM 우선 조회 설정"
 
 

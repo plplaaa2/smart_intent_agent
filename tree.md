@@ -6,4 +6,4 @@
 - custom_components/smart_intent_agent/{settings,correction}.py — Persisted correction options and candidate ranking.
 - custom_components/smart_intent_agent/fallback.py — Fallback agent eligibility.
 - custom_components/smart_intent_agent/brand/icon.png — Local integration icon for Home Assistant.
-- tests/ — planned regression and compatibility checks.
+- tests/test_correction.py — regression checks for correction candidates and Home Assistant preview validation.

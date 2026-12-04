@@ -22,8 +22,8 @@ from .correction import (
     exact_state_candidate,
     name_slot_candidate,
     normalize_query_ending,
-    normalize_request_ending,
     normalize_timer_duration,
+    request_ending_candidates,
     spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
@@ -400,39 +400,54 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
     # Preview the normalized request before dispatch and preserve existing scope. Related file: correction.py.
     async def _async_preview_normalized_request(self, user_input: conversation.ConversationInput) -> str | None:
-        corrected = normalize_request_ending(user_input.text)
-        query_ending = corrected == user_input.text
+        candidates = request_ending_candidates(user_input.text)
+        query_ending = not candidates
         if query_ending:
             corrected = normalize_query_ending(user_input.text)
-        if corrected == user_input.text:
-            return None
+            if corrected == user_input.text:
+                return None
+            candidates.append((corrected, None))
 
         agent = conversation.async_get_agent(self.hass)
         if not isinstance(agent, DefaultAgent):
             return None
         local_input = replace(user_input, agent_id=conversation.HOME_ASSISTANT_AGENT)
-        preview = await agent.async_debug_recognize(replace(local_input, text=corrected)) or {}
-        intent_name = preview.get("intent", {}).get("name")
-        if not intent_name or not preview.get("match") or preview.get("unmatched_slots"):
-            return None
-        targets = preview.get("targets", {})
-        if intent_name == "HassGetState":
-            # A resolved entity can give a negative answer to a state query.
-            valid_target = bool(targets)
-        elif intent_name in {
-            "HassClimateGetTemperature", "HassGetCurrentDate", "HassGetCurrentTime",
-            "HassGetWeather", "HassTimerStatus",
-        }:
-            valid_target = True
-        else:
-            valid_target = not query_ending and any(target.get("matched") is True for target in targets.values())
-        if not valid_target:
-            return None
+        original = None
+        for corrected, expected in candidates:
+            preview = await agent.async_debug_recognize(replace(local_input, text=corrected)) or {}
+            intent_name = preview.get("intent", {}).get("name")
+            if (
+                not intent_name or not preview.get("match") or preview.get("unmatched_slots")
+                or (expected is not None and intent_name not in expected)
+            ):
+                continue
+            targets = preview.get("targets", {})
+            if intent_name == "HassGetState":
+                # A resolved entity can give a negative answer to a state query.
+                valid_target = bool(targets)
+            elif intent_name in {
+                "HassClimateGetTemperature", "HassGetCurrentDate", "HassGetCurrentTime",
+                "HassGetWeather", "HassTimerStatus",
+            }:
+                valid_target = True
+            elif expected is not None and intent_name in {
+                "HassStartTimer", "HassPauseTimer", "HassUnpauseTimer", "HassCancelTimer", "HassCancelAllTimers",
+            }:
+                valid_target = "conversation_command" not in _slot_values(preview)
+            elif intent_name == "HassShoppingListAddItem" and not query_ending:
+                # The default shopping list has an item slot without an entity target.
+                item = _slot_values(preview).get("item")
+                valid_target = isinstance(item, str) and bool(item.strip()) and item.casefold() in user_input.text.casefold()
+            else:
+                valid_target = not query_ending and any(target.get("matched") is True for target in targets.values())
+            if not valid_target:
+                continue
 
-        original = await agent.async_debug_recognize(local_input) or {}
-        if original and not _preserves_action_spacing_scope(original, preview):
-            return None
-        return corrected
+            if original is None:
+                original = await agent.async_debug_recognize(local_input) or {}
+            if not original or _preserves_action_spacing_scope(original, preview):
+                return corrected
+        return None
 
     # Keep timer selector slots separate from the changed duration. Related file: correction.py.
     async def _async_preview_timer_duration(
@@ -442,34 +457,39 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         if candidate is None:
             return None
         corrected, before, after = candidate
+        candidates = []
         if self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING]):
-            corrected = normalize_request_ending(corrected)
-        preview = await agent.async_debug_recognize(replace(user_input, text=corrected)) or {}
-        intent_name = preview.get("intent", {}).get("name")
-        if (
-            intent_name not in {"HassStartTimer", "HassIncreaseTimer", "HassDecreaseTimer"}
-            or not preview.get("match")
-            or preview.get("unmatched_slots")
-        ):
-            return None
-
-        values = _slot_values(preview)
-        if "conversation_command" in values:
-            return None
+            candidates = request_ending_candidates(corrected)
+        candidates.append((corrected, None))
         units = {"hours", "minutes", "seconds"}
-        duration = {unit: values[unit] for unit in units if unit in values}
-        selector = {unit: values[f"start_{unit}"] for unit in units if f"start_{unit}" in values}
         expected_selector = before if before and after else {}
-        if duration != (after or before) or selector != expected_selector or not any(duration.values()):
-            return None
+        original = None
+        for text, expected in candidates:
+            preview = await agent.async_debug_recognize(replace(user_input, text=text)) or {}
+            intent_name = preview.get("intent", {}).get("name")
+            if (
+                intent_name not in {"HassStartTimer", "HassIncreaseTimer", "HassDecreaseTimer"}
+                or not preview.get("match") or preview.get("unmatched_slots")
+                or (expected is not None and intent_name not in expected)
+            ):
+                continue
 
-        original = await agent.async_debug_recognize(user_input) or {}
-        if original and (
-            original.get("intent") not in (None, preview.get("intent"))
-            or any(values.get(key) != value for key, value in _slot_values(original).items())
-        ):
-            return None
-        return corrected
+            values = _slot_values(preview)
+            if "conversation_command" in values:
+                continue
+            duration = {unit: values[unit] for unit in units if unit in values}
+            selector = {unit: values[f"start_{unit}"] for unit in units if f"start_{unit}" in values}
+            if duration != (after or before) or selector != expected_selector or not any(duration.values()):
+                continue
+
+            if original is None:
+                original = await agent.async_debug_recognize(user_input) or {}
+            if (
+                original.get("intent") in (None, preview.get("intent"))
+                and all(values.get(key) == value for key, value in _slot_values(original).items())
+            ):
+                return text
+        return None
 
     # Correct an unresolved HA slot and verify the preview. Related files: correction.py, settings.py.
     async def _async_check_correction(

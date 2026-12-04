@@ -15,6 +15,7 @@ from custom_components.smart_intent_agent.correction import (
     normalize_query_ending,
     normalize_timer_duration,
     parse_korean_integer,
+    request_ending_candidates,
 )
 from custom_components.smart_intent_agent.settings import DEBUG, MASTER
 
@@ -43,6 +44,18 @@ class _ConversationInput:
 
 
 class SpacingTests(TestCase):
+    def test_request_candidates_follow_official_form_for_each_action(self):
+        for original, expected in (
+            ("커튼 내려줘", ["커튼 내려"]),
+            ("TV 멈춰 줘", ["TV 멈춰", "TV 멈춰줘"]),
+            ("거실 온도 22도로 올려 주세요", ["거실 온도 22도로 올려", "거실 온도 22도로 올려줘"]),
+            ("리스트에 사과 추가해 주세요", ["리스트에 사과 추가해줘"]),
+            ("무드등 켜 줘", ["무드등 켜줘"]),
+            ("TV 멈춰 있는 상태", []),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual([text for text, _ in request_ending_candidates(original)], expected)
+
     def test_composes_korean_integer_units(self):
         for text, expected in (
             ("다섯", 5), ("스무", 20), ("스물 다섯", 25), ("아흔아홉", 99),
@@ -193,7 +206,8 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                     await self.agent._async_handle_message(
                         _ConversationInput(original), SimpleNamespace(conversation_id="test")
                     )
-                self.assertEqual(self.local.async_debug_recognize.await_args_list[0].args[0].text, corrected)
+                seen = [call.args[0].text for call in self.local.async_debug_recognize.await_args_list]
+                self.assertEqual(seen[:2], ["커튼 50퍼센트 열어", corrected])
                 converse.assert_awaited_once()
                 self.assertEqual(converse.await_args.kwargs["text"], corrected if use_corrected else original)
 
@@ -213,6 +227,38 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
                     corrected = await self.agent._async_preview_normalized_request(_ConversationInput(original))
                 self.assertEqual(corrected, expected)
+
+    async def test_basic_form_runs_first_and_requires_expected_intent(self):
+        original = "스피커 멈춰 줘"
+        basic = "스피커 멈춰"
+        joined = "스피커 멈춰줘"
+        pause = recognition("HassMediaPause", {"name": "스피커"}, targets={"media_player.speaker": True})
+        other = recognition("HassTurnOff", {"name": "스피커"}, targets={"media_player.speaker": True})
+        for preview, expected, seen in (
+            (pause, basic, [basic, original]),
+            (other, joined, [basic, joined, original]),
+        ):
+            with self.subTest(expected=expected):
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: {basic: preview, joined: pause}.get(message.text)
+                )
+                with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
+                    outcome = await self.agent._async_preview_normalized_request(_ConversationInput(original))
+                self.assertEqual(outcome, expected)
+                self.assertEqual([call.args[0].text for call in self.local.async_debug_recognize.await_args_list], seen)
+
+    async def test_official_joined_form_preserves_the_shopping_item(self):
+        original = "리스트에 사과 추가해 주세요"
+        corrected = "리스트에 사과 추가해줘"
+        for item, expected in (("사과", corrected), ("배", None)):
+            with self.subTest(item=item):
+                preview = recognition("HassShoppingListAddItem", {"item": item})
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: preview if message.text == corrected else None
+                )
+                with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
+                    outcome = await self.agent._async_preview_normalized_request(_ConversationInput(original))
+                self.assertEqual(outcome, expected)
 
     async def test_query_ending_allows_negative_answers_and_requires_read_only_intent(self):
         original = "커튼 닫혀 있니?"

@@ -50,11 +50,45 @@ _KNOW_QUERY = re.compile(r"(?:^|\s)(?:상태|온도|값)[가이은는]?\s+$")
 
 # Join or shorten a request ending without changing the preceding verb. Related file: conversation.py.
 _REQUEST_ENDING = re.compile(r"(?<=[가-힣])(?:[ \t]+줘|[ \t]*(?:주세요|줄래))(?=[.!?。！？]*\s*$)")
+_BASIC_ACTIONS = {
+    "내려": ("HassTurnOff", "HassLightSet", "HassClimateSetTemperature"),
+    "올려": ("HassTurnOn", "HassLightSet", "HassClimateSetTemperature"),
+    "열어": ("HassTurnOn",),
+    "닫아": ("HassTurnOff",),
+    "멈춰": ("HassMediaPause", "HassPauseTimer"),
+    "일시정지해": ("HassMediaPause", "HassPauseTimer"),
+    "정지해": ("HassMediaPause", "HassPauseTimer"),
+    "재개해": ("HassMediaUnpause", "HassUnpauseTimer"),
+    "계속해": ("HassMediaUnpause", "HassUnpauseTimer"),
+    "시작해": ("HassStartTimer", "HassUnpauseTimer"),
+    "설정해": ("HassStartTimer",),
+    "취소해": ("HassCancelTimer", "HassCancelAllTimers"),
+    "삭제해": ("HassCancelTimer", "HassCancelAllTimers"),
+    "맞춰": ("HassStartTimer", "HassClimateSetTemperature"),
+    "걸어": ("HassStartTimer",),
+    "청소해": ("HassVacuumCleanArea",),
+    "잠가": ("HassTurnOn",),
+}
+_BASIC_ACTION_ENDING = re.compile(
+    r"(?<![가-힣])(" + "|".join(_BASIC_ACTIONS) + r")줘(?=[.!?。！？]*\s*$)"
+)
 
 
 def normalize_request_ending(text: str) -> str:
     """Join a polite request ending to the preceding verb."""
     return _REQUEST_ENDING.sub("줘", text)
+
+
+def request_ending_candidates(text: str) -> list[tuple[str, tuple[str, ...] | None]]:
+    """Return verified spelling candidates in official basic-form order."""
+    joined = normalize_request_ending(text)
+    candidates: list[tuple[str, tuple[str, ...] | None]] = []
+    if ending := _BASIC_ACTION_ENDING.search(joined):
+        action = ending[1]
+        candidates.append((joined[:ending.start()] + action + joined[ending.end():], _BASIC_ACTIONS[action]))
+    if joined != text:
+        candidates.append((joined, None))
+    return candidates
 
 
 def normalize_query_ending(text: str) -> str:

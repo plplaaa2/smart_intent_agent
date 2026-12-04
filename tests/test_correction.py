@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
-from hassil import Intents
 from homeassistant.components.conversation.default_agent import DefaultAgent
 from homeassistant.helpers import intent
 
@@ -13,7 +12,6 @@ from custom_components.smart_intent_agent import conversation as agent_module
 from custom_components.smart_intent_agent.conversation import KoreanIntentAgent
 from custom_components.smart_intent_agent.correction import (
     Target,
-    action_spacing_candidate,
     normalize_query_ending,
     normalize_timer_duration,
     parse_korean_integer,
@@ -91,35 +89,6 @@ class SpacingTests(TestCase):
             with self.subTest(original=original):
                 self.assertEqual(normalize_query_ending(original), expected)
 
-    def test_literal_spacing_preserves_the_name(self):
-        definition = Intents.from_dict({
-            "language": "ko",
-            "intents": {"HassMediaPause": {"data": [{"sentences": ["{name} 잠깐 멈춰 줘"]}]}},
-        })
-        for raw in ("스피커 잠깐 멈 춰 줘", "스피커 잠깐 멈춰줘", "스피커 잠깐멈춰줘"):
-            with self.subTest(raw=raw):
-                candidates, reason, _ = action_spacing_candidate(raw, definition)
-                self.assertEqual(reason, "candidate")
-                self.assertEqual(len(candidates), 1)
-                candidate = candidates[0]
-                self.assertEqual(candidate.text, "스피커 잠깐 멈춰 줘")
-                self.assertEqual(candidate.slots, {"name": "스피커"})
-
-        for raw in ("스피커잠깐 멈춰 줘", "스피커 잠깐 멍춰줘"):
-            with self.subTest(raw=raw):
-                self.assertFalse(action_spacing_candidate(raw, definition)[0])
-
-    def test_two_fixed_domains_make_one_spelling_ambiguous(self):
-        definition = Intents.from_dict({
-            "language": "ko",
-            "intents": {"HassTurnOff": {"data": [
-                {"sentences": ["{area} 기기 꺼 줘"], "slots": {"domain": domain}}
-                for domain in ("light", "switch")
-            ]}},
-        })
-        candidates, reason, _ = action_spacing_candidate("거실 기기 꺼줘", definition)
-        self.assertFalse(candidates)
-        self.assertEqual(reason, "ambiguous_action_spacing")
 
 
 class CorrectionTests(IsolatedAsyncioTestCase):
@@ -158,7 +127,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
         return await self.agent._async_check_correction(_ConversationInput(original), self.local, allow_name=True)
 
-    async def test_timer_duration_retries_verified_intent_before_template_scan(self):
+    async def test_timer_duration_retries_verified_intent(self):
         original = "다섯 분 타이머에서 십오 초 늘려 주세요"
         fixed = "5분 타이머에서 15초 늘려줘"
         preview = recognition("HassIncreaseTimer", {"start_minutes": 5, "seconds": 15})
@@ -174,12 +143,10 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         with (
             patch.object(agent_module.conversation, "async_converse", converse),
             patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
-            patch.object(self.agent, "_async_action_spacing") as scan,
         ):
             outcome = await self.agent._async_handle_message(
                 _ConversationInput(original), SimpleNamespace(conversation_id="test")
             )
-        scan.assert_not_called()
         self.assertIs(outcome.response, hit)
         self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], [original, fixed])
 
@@ -328,41 +295,54 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.assertEqual(match.call_args.args[1].domains, {"vacuum"})
         self.assertEqual(match.call_args.args[2].area_id, "living_room")
 
-    async def test_action_spacing_retries_only_a_verified_entity(self):
-        original = "스피커 잠깐 멈춰줘"
-        corrected = "스피커 잠깐 멈춰 줘"
-        template = "{name} 잠깐 멈춰 줘"
-        definition = Intents.from_dict({
-            "language": "ko",
-            "intents": {"HassMediaPause": {"data": [{"sentences": [template]}]}},
-        })
-        self.agent.hass = SimpleNamespace(
-            async_add_executor_job=AsyncMock(side_effect=lambda func, *args: func(*args))
+    async def test_unmatched_action_skips_template_expansion(self):
+        original = "현재 몇 시야"
+        miss = Mock(
+            response_type=intent.IntentResponseType.ERROR,
+            error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH,
+            success_results=[],
+            speech={},
         )
-        self.local.async_get_or_load_intents = AsyncMock(return_value=SimpleNamespace(intents=definition))
-        miss = Mock(response_type=intent.IntentResponseType.ERROR,
-                    error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH, success_results=[])
         miss.as_dict.return_value = {"response_type": "error", "data": {}}
-        miss.speech = {}
-        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[])
+        result = SimpleNamespace(response=miss)
+        self.local.async_debug_recognize = AsyncMock(return_value=None)
+        self.local.async_get_or_load_intents = AsyncMock()
+        converse = AsyncMock(return_value=result)
+        with (
+            patch.object(agent_module.conversation, "async_converse", converse),
+            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+        ):
+            outcome = await self.agent._async_handle_message(
+                _ConversationInput(original), SimpleNamespace(conversation_id="test")
+            )
+        self.assertIs(outcome, result)
+        converse.assert_awaited_once()
+        self.local.async_get_or_load_intents.assert_not_awaited()
+
+    async def test_name_spacing_still_retries_the_verified_device(self):
+        original = "현관등 켜줘"
+        corrected = "현관 등 켜줘"
+        self.targets.append(Target("name", "light.hall", ("현관 등",), frozenset({"light"})))
+        previews = {
+            original: recognition("HassTurnOn", {}, unmatched={"name": "현관등"}),
+            corrected: recognition("HassTurnOn", {"name": "현관 등"}, targets={"light.hall": True}),
+        }
+        self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+        miss = Mock(response_type=intent.IntentResponseType.ERROR,
+                    error_code=intent.IntentResponseErrorCode.NO_VALID_TARGETS, success_results=[], speech={})
+        miss.as_dict.return_value = {"response_type": "error", "data": {}}
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
         hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
-        hit.speech = {}
-        for targets, expected in (({"media_player.speaker": True}, [original, corrected]), ({}, [original])):
-            with self.subTest(targets=targets):
-                preview = recognition("HassMediaPause", {"name": "스피커"}, targets=targets)
-                preview["sentence_template"] = template
-                self.local.async_debug_recognize = AsyncMock(
-                    side_effect=lambda message: preview if message.text == corrected else None
-                )
-                converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
-                with (
-                    patch.object(agent_module.conversation, "async_converse", converse),
-                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
-                ):
-                    await self.agent._async_handle_message(
-                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
-                    )
-                self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], expected)
+        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
+        with (
+            patch.object(agent_module.conversation, "async_converse", converse),
+            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+        ):
+            outcome = await self.agent._async_handle_message(
+                _ConversationInput(original), SimpleNamespace(conversation_id="test")
+            )
+        self.assertIs(outcome.response, hit)
+        self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], [original, corrected])
 
     async def test_partial_success_never_retries(self):
         response = Mock(
@@ -381,97 +361,3 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.assertIs(result, original_result)
         converse.assert_awaited_once()
         get_agent.assert_not_called()
-
-    async def check_action_retry(self, text, corrected, definition, before, after, *, error_code, expected_retry):
-        self.agent.hass = SimpleNamespace(
-            async_add_executor_job=AsyncMock(side_effect=lambda func, *args: func(*args))
-        )
-        self.local.async_get_or_load_intents = AsyncMock(return_value=SimpleNamespace(intents=definition))
-        self.local.async_debug_recognize = AsyncMock(
-            side_effect=lambda message: {text: before, corrected: after}.get(message.text)
-        )
-        miss = Mock(response_type=intent.IntentResponseType.ERROR, error_code=error_code, success_results=[])
-        miss.as_dict.return_value = {"response_type": "error", "data": {}}
-        miss.speech = {}
-        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[])
-        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
-        hit.speech = {}
-        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
-        with (
-            patch.object(self.agent, "_async_preview_normalized_request", return_value=None),
-            patch.object(agent_module.conversation, "async_converse", converse),
-            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
-        ):
-            await self.agent._async_handle_message(
-                _ConversationInput(text), SimpleNamespace(conversation_id="test")
-            )
-        self.local.async_get_or_load_intents.assert_awaited_once()
-        self.assertEqual(
-            [call.kwargs["text"] for call in converse.await_args_list],
-            [text, corrected] if expected_retry else [text],
-        )
-
-    async def test_spacing_after_target_error_preserves_area_or_rejects_retry(self):
-        area_template = "{area} <light> 꺼[줘]"
-        name_template = "{name} 꺼[줘]"
-        definition = Intents.from_dict({
-            "language": "ko",
-            "expansion_rules": {"light": "(조명|전등|등|불)"},
-            "intents": {"HassTurnOff": {"data": [
-                {"sentences": [area_template], "slots": {"domain": "light"}},
-                {"sentences": ["{area} {name} 꺼[줘]", name_template]},
-            ]}},
-        })
-        area_preview = recognition("HassTurnOff", {"area": "거실", "domain": "light"},
-                                   targets={"light.lamp": True, "light.ceiling": True})
-        area_preview["details"]["domain"]["text"] = ""
-        area_preview["sentence_template"] = area_template
-        named_preview = recognition("HassTurnOff", {"name": "거실 등"}, targets={"light.lamp": True})
-        named_preview["sentence_template"] = name_template
-        for label, after, expected in (("불", area_preview, True), ("등", named_preview, False)):
-            with self.subTest(label=label):
-                before = recognition("HassTurnOff", {"area": "거실"}, unmatched={"name": label})
-                await self.check_action_retry(
-                    f"거실 {label} 꺼 줘", f"거실 {label} 꺼줘", definition, before, after,
-                    error_code=intent.IntentResponseErrorCode.NO_VALID_TARGETS, expected_retry=expected,
-                )
-
-    async def test_cover_spacing_uses_the_matching_ha_template(self):
-        self.targets.append(Target("name", "cover.curtain", ("커튼",), frozenset({"cover"}),
-                                   area_id="living_room", floor_id="first"))
-        for verb, rule, expected in (
-            ("열어", "open", "HassTurnOn"), ("닫아", "close", "HassTurnOff"),
-            ("올려", "open", "HassTurnOn"), ("내려", "close", "HassTurnOff"),
-        ):
-            with self.subTest(verb=verb):
-                template = f"{{name}} <{rule}>"
-                definition = Intents.from_dict({
-                    "language": "ko",
-                    "expansion_rules": {rule: f"({verb}|{verb}줘)"},
-                    "intents": {expected: {"data": [
-                        {"sentences": [f"{{cover_classes:device_class}} <{rule}>"], "slots": {"domain": "cover"}},
-                        {"sentences": [template]},
-                    ]}},
-                })
-                after = recognition(expected, {"name": "커튼"}, targets={"cover.curtain": True})
-                after["sentence_template"] = template
-                await self.check_action_retry(
-                    f"커튼 {verb} 줘", f"커튼 {verb}줘", definition, None, after,
-                    error_code=intent.IntentResponseErrorCode.NO_INTENT_MATCH, expected_retry=True,
-                )
-
-    async def test_state_query_spacing_is_checked_but_action_execution_errors_are_not_retried(self):
-        template = "{name} 상태 알려줘"
-        definition = Intents.from_dict({
-            "language": "ko",
-            "intents": {"HassGetState": {"data": [{"sentences": [template]}]}},
-        })
-        after = recognition("HassGetState", {"name": "장스탠드"}, targets={"light.lamp": True})
-        after["sentence_template"] = template
-        for error_code, expected in ((intent.IntentResponseErrorCode.NO_INTENT_MATCH, True),
-                                     (intent.IntentResponseErrorCode.FAILED_TO_HANDLE, False)):
-            with self.subTest(error_code=error_code):
-                await self.check_action_retry(
-                    "장스탠드 상태 알려 줘", "장스탠드 상태 알려줘", definition, None, after,
-                    error_code=error_code, expected_retry=expected,
-                )

@@ -3,12 +3,9 @@
 Related files: conversation.py, settings.py.
 """
 
-from dataclasses import dataclass, replace
-from itertools import islice
+from dataclasses import dataclass
 import re
 import unicodedata
-
-from hassil import Expression, Group, Intents, ListReference, sample_expression
 
 _MIN_GAP = 5
 
@@ -192,127 +189,6 @@ def exact_state_candidate(text: str, targets: list[Target]) -> tuple[str | None,
         return None, None, "ambiguous_name" if matches else "no_exact_name"
     entity_id, label = next(iter(matches.items()))
     return f"{label} 상태", entity_id, "candidate"
-
-# Correct spacing in literal Hangul without moving slot boundaries. Related file: conversation.py.
-_TEMPLATE_TOKEN = re.compile(r"\{[^{}]+\}|[가-힣]{2,}|\s+|.", re.DOTALL)
-_HANGUL_WORD = re.compile(r"[가-힣]+")
-
-
-@dataclass(frozen=True)
-class ActionSpacingCandidate:
-    text: str
-    intent: str
-    template: str | None
-    slots: dict[str, str]
-    fixed_slots: dict[str, object]
-
-
-# Have HassIL sample output slot names instead of list names. Related file: conversation.py.
-def _use_slot_names(expression: Expression) -> Expression:
-    """Copy the expression paths used by sampling, leaving HA templates intact."""
-    if isinstance(expression, ListReference):
-        return replace(expression, list_name=expression.slot_name)
-    if isinstance(expression, Group):
-        return replace(expression, items=[_use_slot_names(item) for item in expression.items])
-    return expression
-
-
-def action_spacing_candidate(
-    text: str, intents: Intents
-) -> tuple[list[ActionSpacingCandidate], str, list[dict[str, object]]]:
-    """Find one spelling and keep its templates for HA to resolve."""
-    text = text.strip()
-    if len(text) > 100 or not re.search(r"[가-힣][ \t]*[가-힣]", text):
-        return [], "unsupported_shape", []
-
-    candidates: list[ActionSpacingCandidate] = []
-    shared_rules = {
-        name: replace(rule, expression=_use_slot_names(rule.expression))
-        for name, rule in intents.expansion_rules.items()
-    }
-    for intent_data in intents.intents.values():
-        for data in intent_data.data:
-            rules = {
-                **shared_rules,
-                **{
-                    name: replace(rule, expression=_use_slot_names(rule.expression))
-                    for name, rule in data.expansion_rules.items()
-                },
-            }
-            for sentence in data.sentences:
-                samples = sample_expression(
-                    _use_slot_names(sentence.expression),
-                    expansion_rules=rules,
-                    expand_lists=False,
-                )
-                for sample in islice(samples, 1024):
-                    match = _match_action_spacing(text, sample)
-                    if match is None:
-                        continue
-                    corrected, slots = match
-                    found = ActionSpacingCandidate(
-                        corrected, intent_data.name, sentence.text, slots, data.slots
-                    )
-                    # Reject different edits, intents or fixed values for the same slots.
-                    # Related file: conversation.py.
-                    for candidate in candidates:
-                        if (
-                            candidate.text != found.text or candidate.intent != found.intent
-                            or (candidate.slots == found.slots and candidate.fixed_slots != found.fixed_slots)
-                        ):
-                            return [], "ambiguous_action_spacing", [
-                                {
-                                    "corrected_text": item.text,
-                                    "intent": item.intent,
-                                    "template": item.template,
-                                    "slots": item.slots,
-                                    "fixed_slots": item.fixed_slots,
-                                }
-                                for item in (candidate, found)
-                            ]
-                    if found not in candidates:
-                        candidates.append(found)
-    return candidates, "candidate" if candidates else "no_action_spacing_match", []
-
-
-def _match_action_spacing(text: str, sample: str) -> tuple[str, dict[str, str]] | None:
-    """Restore spacing inside and between literal words."""
-    pattern = []
-    replacements: list[str] = []
-    slot_names: list[str] = []
-    parts = _TEMPLATE_TOKEN.findall(sample.strip())
-    for index, part in enumerate(parts):
-        if part.startswith("{") and part.endswith("}"):
-            pattern.append(f"(?P<s{len(slot_names)}>.+?)")
-            slot_names.append(part[1:-1])
-        elif part.isspace():
-            if _HANGUL_WORD.fullmatch(parts[index - 1]) and _HANGUL_WORD.fullmatch(parts[index + 1]):
-                pattern.append(rf"(?P<w{len(replacements)}>[ \t]*)")
-                replacements.append(" ")
-            else:
-                pattern.append(r"\s+")
-        elif len(part) > 1:
-            word = r"[ \t]*".join(part)
-            pattern.append(f"(?P<w{len(replacements)}>{word})")
-            replacements.append(part)
-        else:
-            pattern.append(re.escape(part))
-    if not replacements or len(slot_names) > 4 or len(set(slot_names)) != len(slot_names):
-        return None
-    match = re.fullmatch("".join(pattern), text, re.IGNORECASE)
-    if match is None:
-        return None
-    corrected = text
-    for index in reversed(range(len(replacements))):
-        start, end = match.span(f"w{index}")
-        replacement = replacements[index]
-        if replacement != " " or start == end:
-            corrected = corrected[:start] + replacement + corrected[end:]
-    if corrected == text:
-        return None
-    return corrected, {
-        name: match[f"s{index}"].strip() for index, name in enumerate(slot_names)
-    }
 
 
 def spacing_candidate(

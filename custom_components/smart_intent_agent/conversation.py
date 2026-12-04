@@ -18,7 +18,6 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .correction import (
     Target,
-    action_spacing_candidate,
     area_candidate,
     exact_state_candidate,
     name_slot_candidate,
@@ -258,10 +257,12 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         error_code = result.response.error_code
         if result.response.success_results or result.response.response_type != intent.IntentResponseType.ERROR:
             return await finish_local(result, "local")
-        recognition_error = error_code in (
+        if error_code not in (
             intent.IntentResponseErrorCode.NO_INTENT_MATCH,
             intent.IntentResponseErrorCode.NO_VALID_TARGETS,
-        )
+        ):
+            return await finish_local(result, "local")
+        assert error_code is not None
 
         spacing_debug: dict[str, object] = {}
         target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
@@ -270,7 +271,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             user_input, agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
-        # Validate numeric timer slots before the expensive template scan. Related file: correction.py.
+        # Verify timer duration slots before trying name correction. Related file: correction.py.
         if (
             options.get(MASTER, SWITCH_DEFAULTS[MASTER])
             and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
@@ -281,36 +282,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 timer_result = await traced_converse(text=corrected_timer, stage="local_timer_duration")
                 return await finish_local(timer_result, "local_timer_duration")
 
-        # Check spacing on a local error. Only recognition errors can be retried safely.
-        # Related file: correction.py.
-        if spacing_enabled and isinstance(default_agent, DefaultAgent):
-            action_retry = await self._async_action_spacing(
-                local_input, default_agent, error_code, debug_enabled, steps
-            )
-            if action_retry["reason"] == "verified_template" and not recognition_error:
-                action_retry["reason"] = "unsafe_to_retry"
-            spacing_debug["spacing_retry"] = action_retry
-            steps.append({"stage": "spacing_decision", **action_retry})
-            corrected = action_retry.get("corrected_text")
-            if action_retry["reason"] == "verified_template" and isinstance(corrected, str):
-                retry_result = await traced_converse(text=corrected)
-                action_retry["response_type"] = retry_result.response.response_type.value
-                retry_error = retry_result.response.error_code
-                action_retry["error_code"] = retry_error.value if retry_error else None
-                if target_miss and retry_error == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-                    action_retry["returned_original"] = True
-                    self._add_correction_debug(result.response, spacing_debug)
-                    return await finish_local(result, "local_original_error", spacing_debug)
-                self._add_correction_debug(retry_result.response, spacing_debug)
-                return await finish_local(retry_result, "local_retry", spacing_debug)
-
-        if not recognition_error:
-            if spacing_debug:
-                self._add_correction_debug(result.response, spacing_debug)
-            return await finish_local(result, "local", spacing_debug)
-        assert error_code is not None
-
-        # Resolve one exact state-query target before general spacing candidates.
+        # Resolve one exact state-query target before fuzzy name correction.
         # Related file: correction.py.
         if (
             not target_miss
@@ -498,71 +470,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         ):
             return None
         return corrected
-
-    # Use HA's selected template to validate the spacing edit. Related file: correction.py.
-    async def _async_action_spacing(
-        self,
-        user_input: conversation.ConversationInput,
-        agent: DefaultAgent,
-        error_code: intent.IntentResponseErrorCode | None,
-        debug_enabled: bool,
-        steps: list[dict[str, object]],
-    ) -> dict[str, object]:
-        retry: dict[str, object] = {
-            "mode": "action",
-            "initial_error_code": error_code.value if error_code else None,
-            "reason": "recognizer_unavailable",
-        }
-        language_intents = await agent.async_get_or_load_intents(user_input.language)
-        if language_intents is None:
-            return retry
-        candidates, reason, conflicts = await self.hass.async_add_executor_job(
-            action_spacing_candidate, user_input.text, language_intents.intents
-        )
-        retry["reason"] = reason
-        if conflicts and debug_enabled:
-            retry["conflicting_candidates"] = conflicts
-        steps.append({"stage": "spacing", **retry})
-        if not candidates:
-            return retry
-
-        text = candidates[0].text
-        retry["corrected_text"] = text
-        preview = await agent.async_debug_recognize(replace(user_input, text=text))
-        steps.append({"stage": "intent_preview", "input": text, "result": preview})
-        if not preview or not preview.get("match") or preview.get("unmatched_slots"):
-            return {**retry, "reason": "preview_no_match"}
-
-        expected = candidates[0].intent
-        if preview.get("intent", {}).get("name") != expected:
-            return {**retry, "reason": "unexpected_intent"}
-        values = _slot_values(preview)
-        spoken = {
-            key: detail["text"].strip()
-            for key, detail in preview.get("details", {}).items()
-            if isinstance(detail.get("text"), str) and detail["text"].strip()
-        }
-        selected = next((
-            candidate for candidate in candidates
-            if candidate.template == preview.get("sentence_template") and candidate.slots == spoken
-            and all(values.get(key) == value for key, value in candidate.fixed_slots.items())
-        ), None)
-        if selected is None:
-            return {**retry, "reason": "unexpected_slots"}
-
-        if error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS:
-            original = await agent.async_debug_recognize(user_input) or {}
-            if not _preserves_action_spacing_scope(original, preview):
-                return {**retry, "reason": "unexpected_scope"}
-
-        has_entity = "{name}" in (selected.template or "")
-        if has_entity or {"area", "floor", "device_class"} & selected.slots.keys() or "domain" in selected.fixed_slots:
-            scoped = self._scoped_targets(self._correction_targets(), values, expected)
-            ids = self._verified_targets(preview, scoped, expected)
-            if not ids or (has_entity and len(ids) != 1):
-                return {**retry, "reason": "unexpected_target"}
-
-        return {**retry, "reason": "verified_template"}
 
     # Correct an unresolved HA slot and verify the preview. Related files: correction.py, settings.py.
     async def _async_check_correction(

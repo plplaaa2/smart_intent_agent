@@ -17,7 +17,7 @@ from custom_components.smart_intent_agent.correction import (
     parse_korean_integer,
     request_ending_candidates,
 )
-from custom_components.smart_intent_agent.settings import DEBUG, MASTER
+from custom_components.smart_intent_agent.settings import AREA, DEBUG, MASTER, NAME, SPACING
 
 
 def recognition(name, slots, *, unmatched=None, targets=None):
@@ -138,7 +138,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
     async def corrected(self, original, fixed, before, after):
         previews = {original: before, fixed: after}
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
-        return await self.agent._async_check_correction(_ConversationInput(original), self.local, allow_name=True)
+        return await self.agent._async_check_correction(_ConversationInput(original), self.local)
 
     async def test_timer_duration_retries_verified_intent(self):
         original = "다섯 분 타이머에서 십오 초 늘려 주세요"
@@ -207,7 +207,8 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                         _ConversationInput(original), SimpleNamespace(conversation_id="test")
                     )
                 seen = [call.args[0].text for call in self.local.async_debug_recognize.await_args_list]
-                self.assertEqual(seen[:2], ["커튼 50퍼센트 열어", corrected])
+                self.assertEqual(seen[0], original)
+                self.assertIn(corrected, seen[1:])
                 converse.assert_awaited_once()
                 self.assertEqual(converse.await_args.kwargs["text"], corrected if use_corrected else original)
 
@@ -365,7 +366,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         converse.assert_awaited_once()
         self.local.async_get_or_load_intents.assert_not_awaited()
 
-    async def test_name_spacing_still_retries_the_verified_device(self):
+    async def test_name_spacing_is_in_the_first_request(self):
         original = "현관등 켜줘"
         corrected = "현관 등 켜줘"
         self.targets.append(Target("name", "light.hall", ("현관 등",), frozenset({"light"})))
@@ -374,12 +375,9 @@ class CorrectionTests(IsolatedAsyncioTestCase):
             corrected: recognition("HassTurnOn", {"name": "현관 등"}, targets={"light.hall": True}),
         }
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
-        miss = Mock(response_type=intent.IntentResponseType.ERROR,
-                    error_code=intent.IntentResponseErrorCode.NO_VALID_TARGETS, success_results=[], speech={})
-        miss.as_dict.return_value = {"response_type": "error", "data": {}}
         hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
         hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
-        converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
+        converse = AsyncMock(return_value=SimpleNamespace(response=hit))
         with (
             patch.object(agent_module.conversation, "async_converse", converse),
             patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
@@ -388,7 +386,98 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 _ConversationInput(original), SimpleNamespace(conversation_id="test")
             )
         self.assertIs(outcome.response, hit)
-        self.assertEqual([call.kwargs["text"] for call in converse.await_args_list], [original, corrected])
+        converse.assert_awaited_once()
+        self.assertEqual(converse.await_args.kwargs["text"], corrected)
+
+    async def test_combines_area_name_and_action_in_the_first_request(self):
+        original = "거실ㄹ 장스탠드으 켜 줘"
+        action_only = "거실ㄹ 장스탠드으 켜줘"
+        corrected = "거실 장스탠드 켜줘"
+        partial = recognition("HassTurnOn", {}, unmatched={"area": "거실ㄹ", "name": "장스탠드으"})
+        verified = recognition("HassTurnOn", {"area": "거실", "name": "장스탠드"}, targets={"light.lamp": True})
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for initial, options, expected in (
+            (partial, {}, corrected),
+            (None, {}, corrected),
+            (partial, {AREA: False}, original),
+        ):
+            with self.subTest(raw_recognition=initial, options=options):
+                self.agent.entry.options = {MASTER: True, **options}
+                previews = {original: initial, action_only: partial, corrected: verified}
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
+
+    async def test_combined_correction_respects_each_setting_and_keeps_scope(self):
+        original = "서지등 켜 줘"
+        action_only = "서지등 켜줘"
+        name_only = "서재 등 켜 줘"
+        corrected = "서재 등 켜줘"
+        self.targets.extend([
+            Target("name", "light.study", ("서재 등",), frozenset({"light"})),
+            Target("name", "light.desk", ("책상 조명",), frozenset({"light"})),
+        ])
+        partial = recognition("HassTurnOn", {}, unmatched={"name": "서지등"})
+        split = recognition("HassTurnOn", {"area": "서재"}, unmatched={"name": "등 "})
+        verified = recognition("HassTurnOn", {"name": "서재 등"}, targets={"light.study": True})
+        area_wide = recognition("HassTurnOn", {"area": "서재", "domain": "light"},
+                                targets={"light.study": True, "light.desk": True})
+        wrong_intent = recognition("HassTurnOff", {"name": "서재 등"}, targets={"light.study": True})
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for options, candidate, expected in (
+            ({}, verified, corrected),
+            ({AREA: False}, verified, corrected),
+            ({SPACING: False}, verified, original),
+            ({NAME: False}, verified, original),
+            ({MASTER: False}, verified, original),
+            ({}, area_wide, original),
+            ({}, wrong_intent, original),
+        ):
+            with self.subTest(options=options, candidate=candidate):
+                self.agent.entry.options = {MASTER: True, **options}
+                previews = {original: partial, action_only: partial, name_only: split, corrected: candidate}
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
+
+    async def test_action_only_preview_cannot_widen_a_rejected_name_candidate(self):
+        original = "거실 장스탠드으 켜 줘"
+        action_only = "거실 장스탠드으 켜줘"
+        combined = "거실 장스탠드 켜줘"
+        partial = recognition("HassTurnOn", {"area": "거실"}, unmatched={"name": "장스탠드으"})
+        area_wide = recognition("HassTurnOn", {"area": "거실", "domain": "light"},
+                                targets={"light.lamp": True, "light.ceiling": True})
+        previews = {original: partial, action_only: area_wide, combined: area_wide}
+        self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+        miss = Mock(response_type=intent.IntentResponseType.ERROR,
+                    error_code=intent.IntentResponseErrorCode.NO_VALID_TARGETS, success_results=[], speech={})
+        miss.as_dict.return_value = {"response_type": "error", "data": {}}
+        converse = AsyncMock(return_value=SimpleNamespace(response=miss))
+        with (
+            patch.object(agent_module.conversation, "async_converse", converse),
+            patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+        ):
+            await self.agent._async_handle_message(_ConversationInput(original), SimpleNamespace(conversation_id="test"))
+        converse.assert_awaited_once()
+        self.assertEqual(converse.await_args.kwargs["text"], original)
 
     async def test_partial_success_never_retries(self):
         response = Mock(
@@ -400,10 +489,10 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         response.speech = {}
         original_result = SimpleNamespace(response=response)
         with patch.object(agent_module.conversation, "async_converse", AsyncMock(return_value=original_result)) as converse:
-            with patch.object(agent_module.conversation, "async_get_agent") as get_agent:
+            with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
+                self.local.async_debug_recognize = AsyncMock(return_value=None)
                 result = await self.agent._async_handle_message(
                     _ConversationInput("거실ㄹ 조명 켜줘"), SimpleNamespace(conversation_id="test")
                 )
         self.assertIs(result, original_result)
         converse.assert_awaited_once()
-        get_agent.assert_not_called()

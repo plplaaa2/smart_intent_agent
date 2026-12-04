@@ -24,7 +24,6 @@ from .correction import (
     normalize_query_ending,
     normalize_timer_duration,
     request_ending_candidates,
-    spacing_candidate,
 )
 from .fallback import async_fallback_agents, is_weather_query
 from .settings import (
@@ -242,54 +241,59 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 result.response, {"llm_first": WEATHER_QUERY, "llm_to_local_fallback": reason}
             )
             return finish(result, "local_fallback")
-        spacing_enabled = options.get(MASTER, SWITCH_DEFAULTS[MASTER]) and options.get(
-            SPACING, SWITCH_DEFAULTS[SPACING]
-        )
-        if spacing_enabled:
-            corrected = await self._async_preview_normalized_request(
-                replace(user_input, conversation_id=chat_log.conversation_id),
-            )
-            if corrected is not None:
-                result = await traced_converse(text=corrected, stage="local_spacing_first")
-                return await finish_local(result, "local_spacing_first")
-
-        result = await traced_converse(text=user_input.text, stage="local_original")
-        error_code = result.response.error_code
-        if result.response.success_results or result.response.response_type != intent.IntentResponseType.ERROR:
-            return await finish_local(result, "local")
-        if error_code not in (
-            intent.IntentResponseErrorCode.NO_INTENT_MATCH,
-            intent.IntentResponseErrorCode.NO_VALID_TARGETS,
-        ):
-            return await finish_local(result, "local")
-        assert error_code is not None
-
-        spacing_debug: dict[str, object] = {}
-        target_miss = error_code == intent.IntentResponseErrorCode.NO_VALID_TARGETS
-        default_agent = conversation.async_get_agent(self.hass)
+        # Verify name, area, and ending corrections before dispatch. Related files: correction.py, settings.py.
+        correction_enabled = options.get(MASTER, SWITCH_DEFAULTS[MASTER])
+        default_agent = conversation.async_get_agent(self.hass) if correction_enabled else None
         local_input = replace(
             user_input, agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
         )
-        # Verify timer duration slots before trying name correction. Related file: correction.py.
+        correction_debug = None
+        if isinstance(default_agent, DefaultAgent):
+            original = None
+            if options.get(NAME, SWITCH_DEFAULTS[NAME]) or options.get(AREA, SWITCH_DEFAULTS[AREA]):
+                original = await default_agent.async_debug_recognize(local_input) or {}
+                correction_debug = await self._async_check_correction(
+                    local_input, default_agent, original=original,
+                )
+            if correction_debug is not None:
+                steps.append({"stage": "similarity", "result": correction_debug})
+                if correction_debug.get("verified_entity") or correction_debug.get("verified_area"):
+                    corrected = correction_debug.get("corrected_text")
+                    if isinstance(corrected, str):
+                        result = await traced_converse(text=corrected, stage="local_correction_first")
+                        self._add_correction_debug(result.response, correction_debug)
+                        return await finish_local(result, "local_correction_first", correction_debug)
+            # Keep an unverified entity correction from becoming an area action. Related file: correction.py.
+            name_candidate = correction_debug and correction_debug.get("candidate_entity_id")
+            if options.get(SPACING, SWITCH_DEFAULTS[SPACING]) and not name_candidate:
+                corrected = await self._async_preview_normalized_request(
+                    local_input, agent=default_agent, original=original,
+                )
+                if corrected is not None:
+                    result = await traced_converse(text=corrected, stage="local_spacing_first")
+                    return await finish_local(result, "local_spacing_first")
+
+        result = await traced_converse(text=user_input.text, stage="local_original")
+        if correction_debug is not None:
+            self._add_correction_debug(result.response, correction_debug)
+        error_code = result.response.error_code
         if (
-            options.get(MASTER, SWITCH_DEFAULTS[MASTER])
-            and error_code == intent.IntentResponseErrorCode.NO_INTENT_MATCH
-            and isinstance(default_agent, DefaultAgent)
+            result.response.success_results or result.response.response_type != intent.IntentResponseType.ERROR
+            or error_code != intent.IntentResponseErrorCode.NO_INTENT_MATCH
         ):
+            return await finish_local(result, "local", correction_debug)
+
+        # Recover explicit timer durations after a recognition miss. Related file: correction.py.
+        if isinstance(default_agent, DefaultAgent):
             corrected_timer = await self._async_preview_timer_duration(local_input, default_agent)
             if corrected_timer is not None:
                 timer_result = await traced_converse(text=corrected_timer, stage="local_timer_duration")
                 return await finish_local(timer_result, "local_timer_duration")
 
-        # Resolve one exact state-query target before fuzzy name correction.
+        # Recover an exact state query after a recognition miss.
         # Related file: correction.py.
-        if (
-            not target_miss
-            and self.entry.options.get(MASTER, SWITCH_DEFAULTS[MASTER])
-            and self.entry.options.get(NAME, SWITCH_DEFAULTS[NAME])
-            and isinstance(default_agent, DefaultAgent)
-        ):
+        if options.get(NAME, SWITCH_DEFAULTS[NAME]) and isinstance(default_agent, DefaultAgent):
             candidate, entity_id, reason = exact_state_candidate(
                 user_input.text, self._correction_targets()
             )
@@ -316,90 +320,21 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     "corrected_text": candidate,
                     "preview_details": preview,
                 }
-                # Preserve the candidate through later fallback paths. Related file: correction.py.
-                spacing_debug["state_query"] = state_debug
+                correction_debug = {**(correction_debug or {}), "state_query": state_debug}
                 steps.append({"stage": "state_query_preview", "result": preview, **state_debug})
                 if verified:
                     retry_result = await traced_converse(text=candidate)
-                    self._add_correction_debug(retry_result.response, {"state_query": state_debug})
-                    return await finish_local(retry_result, "local_retry", spacing_debug)
+                    self._add_correction_debug(retry_result.response, correction_debug)
+                    return await finish_local(retry_result, "local_retry", correction_debug)
                 steps.append({"stage": "state_query_decision", **state_debug})
-        # Keep the existing name-spacing retry after action spacing. Related file: correction.py.
-        if (
-            spacing_enabled and target_miss
-            and options.get(NAME, SWITCH_DEFAULTS[NAME])
-            and isinstance(default_agent, DefaultAgent)
-        ):
-            local_text, entity_id, expected, reason = spacing_candidate(
-                user_input.text, self._correction_targets()
-            )
-            retry: dict[str, object] = {"reason": reason, "mode": "name", "initial_error_code": error_code.value}
-            spacing_debug["name_spacing_retry"] = retry
-            steps.append({"stage": "spacing", **retry})
-            if reason == "candidate":
-                retry["corrected_text"] = local_text
-                preview = await default_agent.async_debug_recognize(replace(local_input, text=local_text))
-                steps.append({"stage": "intent_preview", "input": local_text, "result": preview})
-                if not preview or not preview.get("match"):
-                    retry["reason"] = "preview_no_match"
-                elif preview.get("intent", {}).get("name") != expected:
-                    retry["reason"] = "unexpected_intent"
-                elif set(preview.get("slots", {})) != {"name"} or {
-                    key for key, target in preview.get("targets", {}).items() if target.get("matched") is True
-                } != {entity_id}:
-                    retry["reason"] = "unexpected_target"
-                else:
-                    original = await default_agent.async_debug_recognize(local_input) or {}
-                    if (
-                        set(original.get("unmatched_slots", {})) == {"name"}
-                        and _preserves_recognition(original, preview, {"name"})
-                    ):
-                        retry["reason"] = "verified_target"
-                    else:
-                        retry["reason"] = "unexpected_slots"
-            steps.append({"stage": "spacing_decision", **retry})
-            if retry["reason"] == "verified_target":
-                retry_result = await traced_converse(text=local_text)
-                retry_error = retry_result.response.error_code
-                retry["response_type"] = retry_result.response.response_type.value
-                retry["error_code"] = retry_error.value if retry_error else None
-                if retry_error == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-                    retry["returned_original"] = True
-                    self._add_correction_debug(result.response, spacing_debug)
-                    return await finish_local(result, "local_original_error", spacing_debug)
-                self._add_correction_debug(retry_result.response, spacing_debug)
-                return await finish_local(retry_result, "local_retry", spacing_debug)
-
-        correction_debug = await self._async_check_correction(
-            local_input, default_agent, allow_name=target_miss
-        )
-        steps.append({"stage": "similarity", "result": correction_debug})
-        # Execute a verified single-entity correction once. Related file: correction.py.
-        if correction_debug and (correction_debug.get("verified_entity") or correction_debug.get("verified_area")):
-            corrected = correction_debug.get("corrected_text")
-            if isinstance(corrected, str):
-                retry_result = await traced_converse(text=corrected)
-                retry_error = retry_result.response.error_code
-                steps.append({
-                    "stage": "similarity_retry",
-                    "error_code": retry_error.value if retry_error else None,
-                })
-                if target_miss and retry_error == intent.IntentResponseErrorCode.NO_INTENT_MATCH:
-                    correction_debug["returned_original"] = True
-                    self._add_correction_debug(
-                        result.response, {**correction_debug, **spacing_debug}
-                    )
-                    return await finish_local(result, "local_original_error", {**correction_debug, **spacing_debug})
-                self._add_correction_debug(
-                    retry_result.response, {**correction_debug, **spacing_debug}
-                )
-                return await finish_local(retry_result, "local_retry", {**correction_debug, **spacing_debug})
-        if correction_debug is not None or spacing_debug:
-            self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
-        return await finish_local(result, "local", {**(correction_debug or {}), **spacing_debug})
+                self._add_correction_debug(result.response, correction_debug)
+        return await finish_local(result, "local", correction_debug)
 
     # Preview the normalized request before dispatch and preserve existing scope. Related file: correction.py.
-    async def _async_preview_normalized_request(self, user_input: conversation.ConversationInput) -> str | None:
+    async def _async_preview_normalized_request(
+        self, user_input: conversation.ConversationInput, *,
+        agent: DefaultAgent | None = None, original: dict | None = None,
+    ) -> str | None:
         candidates = request_ending_candidates(user_input.text)
         query_ending = not candidates
         if query_ending:
@@ -408,11 +343,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 return None
             candidates.append((corrected, None))
 
-        agent = conversation.async_get_agent(self.hass)
+        if agent is None:
+            agent = conversation.async_get_agent(self.hass)
         if not isinstance(agent, DefaultAgent):
             return None
         local_input = replace(user_input, agent_id=conversation.HOME_ASSISTANT_AGENT)
-        original = None
         for corrected, expected in candidates:
             preview = await agent.async_debug_recognize(replace(local_input, text=corrected)) or {}
             intent_name = preview.get("intent", {}).get("name")
@@ -495,21 +430,36 @@ class KoreanIntentAgent(conversation.ConversationEntity):
     async def _async_check_correction(
         self,
         user_input: conversation.ConversationInput,
-        default_agent: conversation.ConversationEntity | conversation.AbstractConversationAgent | None,
+        default_agent: DefaultAgent,
         *,
-        allow_name: bool,
+        original: dict | None = None,
     ) -> dict[str, object] | None:
         """Return diagnostics without executing fuzzy corrections."""
         options = self.entry.options
         if not options.get(MASTER, SWITCH_DEFAULTS[MASTER]):
             return None
 
-        correct_name = allow_name and options.get(NAME, SWITCH_DEFAULTS[NAME])
+        correct_name = options.get(NAME, SWITCH_DEFAULTS[NAME])
         correct_area = options.get(AREA, SWITCH_DEFAULTS[AREA])
-        if not (correct_name or correct_area) or not isinstance(default_agent, DefaultAgent):
+        if not (correct_name or correct_area):
             return None
 
-        original = await default_agent.async_debug_recognize(user_input) or {}
+        if original is None:
+            original = await default_agent.async_debug_recognize(user_input) or {}
+        if not original:
+            # An ending change can expose unresolved slots without dispatching the utterance.
+            # Related file: correction.py.
+            for text, expected in self._target_ending_candidates(user_input.text):
+                normalized_input = replace(user_input, text=text)
+                preview = await default_agent.async_debug_recognize(normalized_input) or {}
+                intent_name = preview.get("intent", {}).get("name")
+                if (
+                    intent_name and (expected is None or intent_name in expected)
+                    and preview.get("unmatched_slots", {}).keys() & {"area", "name"}
+                ):
+                    user_input = normalized_input
+                    original = preview
+                    break
         unmatched = original.get("unmatched_slots", {})
         intent_name = original.get("intent", {}).get("name")
         if not intent_name or not unmatched:
@@ -527,19 +477,19 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             )
             diagnostics.update(correction.details)
             diagnostics["corrected_text"] = correction.candidate
-            if correction.candidate and correction.candidate != user_input.text:
-                candidate = await default_agent.async_debug_recognize(
-                    replace(user_input, text=correction.candidate)
-                ) or {}
-                verified = _preserves_recognition(original, candidate, {"name"}) and (
-                    self._verified_targets(candidate, names, intent_name)
-                    == {correction.details["candidate_entity_id"]}
+            if correction.candidate:
+                text, candidate, verified = await self._async_preview_corrected_slots(
+                    user_input, default_agent, original, correction.candidate, names,
+                    entity_id=correction.details["candidate_entity_id"],
                 )
                 diagnostics.update({
+                    "corrected_text": text,
                     "preview_details": candidate,
                     "intent_preview": "matched" if verified else "unverified",
                     "verified_entity": verified,
                 })
+                if verified:
+                    diagnostics["decision"] = "verified"
 
         if correct_area and "area" in unmatched:
             area_debug = await self._async_preview_area(
@@ -558,6 +508,55 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             },
         )
         return diagnostics
+
+    # Normalize the ending independently of the area and name spans. Related file: correction.py.
+    def _target_ending_candidates(self, text: str) -> list[tuple[str, tuple[str, ...] | None]]:
+        if not self.entry.options.get(SPACING, SWITCH_DEFAULTS[SPACING]):
+            return []
+        candidates = request_ending_candidates(text)
+        if candidates:
+            return candidates
+        query = normalize_query_ending(text)
+        if query != text:
+            return [(query, ("HassGetState", "HassClimateGetTemperature"))]
+        return []
+
+    # Check the combined text against the original intent and target scope. Related file: correction.py.
+    async def _async_preview_corrected_slots(
+        self, user_input: conversation.ConversationInput, agent: DefaultAgent,
+        original: dict, corrected: str, targets: list[Target], *,
+        entity_id: str | None = None, area: Target | None = None,
+    ) -> tuple[str, dict, bool]:
+        candidates = self._target_ending_candidates(corrected)
+        candidates.append((corrected, None))
+        corrected_slots = set(original["unmatched_slots"])
+        intent_name = original["intent"]["name"]
+        first_preview = None
+        for text, expected in candidates:
+            if text == user_input.text or (expected is not None and intent_name not in expected):
+                continue
+            preview = await agent.async_debug_recognize(replace(user_input, text=text)) or {}
+            if first_preview is None:
+                first_preview = (text, preview, False)
+            if not _preserves_recognition(original, preview, corrected_slots):
+                continue
+            values = _slot_values(preview)
+            if area is not None:
+                area_name = values["area"]
+                if not isinstance(area_name, str):
+                    continue
+                resolved = list(intent.find_areas(area_name, area_registry.async_get(self.hass)))
+                if [entry.id for entry in resolved] != [area.identity]:
+                    continue
+            scoped = self._scoped_targets(targets, values, intent_name) if area is not None else targets
+            verified_ids = self._verified_targets(preview, scoped, intent_name)
+            if entity_id is not None:
+                verified = verified_ids == {entity_id}
+            else:
+                verified = len(verified_ids) == 1 if "name" in values else bool(verified_ids)
+            if verified:
+                return text, preview, True
+        return first_preview or (corrected, {}, False)
 
     # Verify the area slot separately from entity IDs. Related files: correction.py, settings.py.
     async def _async_preview_area(
@@ -605,29 +604,14 @@ class KoreanIntentAgent(conversation.ConversationEntity):
             corrected = name_correction.candidate
             expected_entity = name_correction.details["candidate_entity_id"]
 
-        if corrected == user_input.text:
-            return {**diagnostics, "reason": "unchanged"}
-        confirmed = await agent.async_debug_recognize(replace(user_input, text=corrected)) or {}
+        corrected, confirmed, verified = await self._async_preview_corrected_slots(
+            user_input, agent, original, corrected, targets, entity_id=expected_entity, area=area,
+        )
         diagnostics.update({
             "corrected_text": corrected,
             "original_preview": original,
             "candidate_preview": confirmed,
         })
-        verified = False
-        if _preserves_recognition(original, confirmed, set(unmatched)):
-            values = _slot_values(confirmed)
-            area_name = values["area"]
-            if isinstance(area_name, str):
-                resolved = list(intent.find_areas(area_name, area_registry.async_get(self.hass)))
-                if [entry.id for entry in resolved] == [area.identity]:
-                    scoped = self._scoped_targets(targets, values, intent_name)
-                    verified_ids = self._verified_targets(confirmed, scoped, intent_name)
-                    verified = bool(verified_ids)
-                    if expected_entity is not None:
-                        verified = verified_ids == {expected_entity}
-                    elif "name" in values:
-                        verified = len(verified_ids) == 1
-
         diagnostics["intent_preview"] = "matched" if verified else "unverified"
         diagnostics["verified_area"] = verified
         return diagnostics

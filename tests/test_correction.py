@@ -180,6 +180,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 self.assertEqual(corrected, expected)
 
     async def test_joined_request_is_previewed_and_dispatched_before_original(self):
+        self.agent.entry.options[NAME] = False
         verified = recognition("HassSetPosition", {"name": "커튼", "position": 50},
                                targets={"cover.curtain": True})
         unverified = recognition("HassSetPosition", {"position": 50}, unmatched={"name": "커튼"})
@@ -279,6 +280,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 self.assertEqual(outcome, expected)
 
     async def test_area_accepts_entity_ids_only_and_rejects_out_of_area_targets(self):
+        self.agent.entry.options.update({NAME: False, SPACING: False})
         before = recognition("HassTurnOn", {"domain": "light"}, unmatched={"area": "거실ㄹ"})
         slots = {"domain": "light", "area": "거실"}
         for targets, expected in (
@@ -367,6 +369,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.local.async_get_or_load_intents.assert_not_awaited()
 
     async def test_name_spacing_is_in_the_first_request(self):
+        self.agent.entry.options[SPACING] = False
         original = "현관등 켜줘"
         corrected = "현관 등 켜줘"
         self.targets.append(Target("name", "light.hall", ("현관 등",), frozenset({"light"})))
@@ -418,6 +421,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                 self.assertEqual(converse.await_args.kwargs["text"], expected)
 
     async def test_combined_correction_respects_each_setting_and_keeps_scope(self):
+        area_preview = self.enterContext(patch.object(self.agent, "_async_preview_area", AsyncMock()))
         original = "서지등 켜 줘"
         action_only = "서지등 켜줘"
         name_only = "서재 등 켜 줘"
@@ -457,6 +461,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                     )
                 converse.assert_awaited_once()
                 self.assertEqual(converse.await_args.kwargs["text"], expected)
+        area_preview.assert_not_awaited()
 
     async def test_action_only_preview_cannot_widen_a_rejected_name_candidate(self):
         original = "거실 장스탠드으 켜 줘"

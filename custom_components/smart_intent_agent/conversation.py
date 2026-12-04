@@ -462,18 +462,21 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     break
         unmatched = original.get("unmatched_slots", {})
         intent_name = original.get("intent", {}).get("name")
-        if not intent_name or not unmatched:
+        # Gate each name correction by its option and unresolved slot. Related files: settings.py, correction.py.
+        correct_name = correct_name and unmatched.keys() == {"name"} and isinstance(unmatched["name"], str)
+        correct_area = correct_area and "area" in unmatched
+        if not intent_name or not (correct_name or correct_area):
             return None
 
         targets = self._correction_targets()
         diagnostics: dict[str, object] = {"mode": "correction_preview"}
-        if correct_name and set(unmatched) == {"name"} and isinstance(unmatched["name"], str):
+        if correct_name:
             names = self._scoped_targets(targets, _slot_values(original), intent_name)
             if intent_name == "HassTurnOn" and original.get("sentence_template") in _SCENE_TEMPLATES:
                 names = [target for target in names if "scene" in target.domains]
             correction = name_slot_candidate(
                 user_input.text, unmatched["name"], names, similarity_score(options, NAME_THRESHOLD),
-                allow_exact=options.get(SPACING, SWITCH_DEFAULTS[SPACING]),
+                allow_exact=True,
             )
             diagnostics.update(correction.details)
             diagnostics["corrected_text"] = correction.candidate
@@ -491,7 +494,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 if verified:
                     diagnostics["decision"] = "verified"
 
-        if correct_area and "area" in unmatched:
+        if correct_area:
             area_debug = await self._async_preview_area(
                 user_input, default_agent, original, targets, similarity_score(options, AREA_THRESHOLD)
             )

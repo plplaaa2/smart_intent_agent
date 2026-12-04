@@ -106,6 +106,38 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
         return await self.agent._async_check_correction(_ConversationInput(original), self.local, allow_name=True)
 
+    async def test_joined_request_is_previewed_and_dispatched_before_original(self):
+        original = "커튼 50퍼센트 열어 줘"
+        corrected = "커튼 50퍼센트 열어줘"
+        verified = recognition("HassSetPosition", {"name": "커튼", "position": 50},
+                               targets={"cover.curtain": True})
+        unverified = recognition("HassSetPosition", {"position": 50}, unmatched={"name": "커튼"})
+        wrong_scope = recognition("HassSetPosition", {"name": "커튼", "position": 50},
+                                  targets={"cover.other": True})
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[])
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        hit.speech = {}
+        for preview, before, expected in (
+            (verified, None, corrected),
+            (unverified, None, original),
+            (verified, wrong_scope, original),
+        ):
+            with self.subTest(expected=expected, before=before):
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: {corrected: preview, original: before}.get(message.text)
+                )
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                self.assertEqual(self.local.async_debug_recognize.await_args_list[0].args[0].text, corrected)
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
+
     async def test_area_accepts_entity_ids_only_and_rejects_out_of_area_targets(self):
         before = recognition("HassTurnOn", {"domain": "light"}, unmatched={"area": "거실ㄹ"})
         slots = {"domain": "light", "area": "거실"}
@@ -240,6 +272,7 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         hit.speech = {}
         converse = AsyncMock(side_effect=[SimpleNamespace(response=miss), SimpleNamespace(response=hit)])
         with (
+            patch.object(self.agent, "_async_preview_joined_request", return_value=None),
             patch.object(agent_module.conversation, "async_converse", converse),
             patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
         ):

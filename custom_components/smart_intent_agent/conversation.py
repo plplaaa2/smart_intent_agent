@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from functools import partial
+import re
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation.default_agent import DefaultAgent
@@ -148,8 +149,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         steps: list[dict[str, object]] = []
         debug_enabled = bool(self.entry.options.get(DEBUG, False))
 
-        async def traced_converse(*, text: str, agent_id: str | None = None):
-            stage = "llm" if agent_id else ("local_original" if not steps else "local_retry")
+        async def traced_converse(*, text: str, agent_id: str | None = None, stage: str | None = None):
+            if stage is None:
+                stage = "llm" if agent_id else ("local_original" if not steps else "local_retry")
             try:
                 outcome = await converse(text=text, agent_id=agent_id)
             except Exception as err:
@@ -239,7 +241,18 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 result.response, {"llm_first": WEATHER_QUERY, "llm_to_local_fallback": reason}
             )
             return finish(result, "local_fallback")
-        result = await traced_converse(text=user_input.text)
+        spacing_enabled = options.get(MASTER, SWITCH_DEFAULTS[MASTER]) and options.get(
+            SPACING, SWITCH_DEFAULTS[SPACING]
+        )
+        if spacing_enabled:
+            corrected = await self._async_preview_joined_request(
+                replace(user_input, conversation_id=chat_log.conversation_id),
+            )
+            if corrected is not None:
+                result = await traced_converse(text=corrected, stage="local_spacing_first")
+                return await finish_local(result, "local_spacing_first")
+
+        result = await traced_converse(text=user_input.text, stage="local_original")
         error_code = result.response.error_code
         if result.response.success_results or result.response.response_type != intent.IntentResponseType.ERROR:
             return await finish_local(result, "local")
@@ -254,10 +267,6 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         local_input = replace(
             user_input, agent_id=conversation.HOME_ASSISTANT_AGENT,
             conversation_id=chat_log.conversation_id,
-        )
-        options = self.entry.options
-        spacing_enabled = options.get(MASTER, SWITCH_DEFAULTS[MASTER]) and options.get(
-            SPACING, SWITCH_DEFAULTS[SPACING]
         )
         # Check spacing on a local error. Only recognition errors can be retried safely.
         # Related file: correction.py.
@@ -403,6 +412,29 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         if correction_debug is not None or spacing_debug:
             self._add_correction_debug(result.response, {**(correction_debug or {}), **spacing_debug})
         return await finish_local(result, "local", {**(correction_debug or {}), **spacing_debug})
+
+    # Preview the joined request before dispatch and preserve existing scope. Related file: correction.py.
+    async def _async_preview_joined_request(self, user_input: conversation.ConversationInput) -> str | None:
+        corrected = re.sub(r"(?<=[가-힣])[ \t]+줘(?=\s*$)", "줘", user_input.text)
+        if corrected == user_input.text:
+            return None
+
+        agent = conversation.async_get_agent(self.hass)
+        if not isinstance(agent, DefaultAgent):
+            return None
+        local_input = replace(user_input, agent_id=conversation.HOME_ASSISTANT_AGENT)
+        preview = await agent.async_debug_recognize(replace(local_input, text=corrected)) or {}
+        intent_name = preview.get("intent", {}).get("name")
+        if not intent_name or not preview.get("match") or preview.get("unmatched_slots"):
+            return None
+        matched_target = any(target.get("matched") is True for target in preview.get("targets", {}).values())
+        if not matched_target and intent_name not in {"HassGetCurrentDate", "HassGetCurrentTime", "HassGetWeather"}:
+            return None
+
+        original = await agent.async_debug_recognize(local_input) or {}
+        if original and not _preserves_action_spacing_scope(original, preview):
+            return None
+        return corrected
 
     # Use HA's selected template to validate the spacing edit. Related file: correction.py.
     async def _async_action_spacing(

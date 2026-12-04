@@ -415,7 +415,11 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
     # Preview the joined request before dispatch and preserve existing scope. Related file: correction.py.
     async def _async_preview_joined_request(self, user_input: conversation.ConversationInput) -> str | None:
-        corrected = re.sub(r"(?<=[가-힣])[ \t]+줘(?=\s*$)", "줘", user_input.text)
+        corrected = re.sub(
+            r"(?<=[가-힣])(?:[ \t]+줘|[ \t]*(?:주세요|줄래))(?=[.!?。！？]*\s*$)",
+            "줘",
+            user_input.text,
+        )
         if corrected == user_input.text:
             return None
 

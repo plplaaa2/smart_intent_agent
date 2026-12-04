@@ -107,8 +107,6 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         return await self.agent._async_check_correction(_ConversationInput(original), self.local, allow_name=True)
 
     async def test_joined_request_is_previewed_and_dispatched_before_original(self):
-        original = "커튼 50퍼센트 열어 줘"
-        corrected = "커튼 50퍼센트 열어줘"
         verified = recognition("HassSetPosition", {"name": "커튼", "position": 50},
                                targets={"cover.curtain": True})
         unverified = recognition("HassSetPosition", {"position": 50}, unmatched={"name": "커튼"})
@@ -117,12 +115,13 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[])
         hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
         hit.speech = {}
-        for preview, before, expected in (
-            (verified, None, corrected),
-            (unverified, None, original),
-            (verified, wrong_scope, original),
+        for original, corrected, preview, before, use_corrected in (
+            ("커튼 50퍼센트 열어 줘", "커튼 50퍼센트 열어줘", verified, None, True),
+            ("커튼 50퍼센트 열어 주세요", "커튼 50퍼센트 열어줘", verified, None, True),
+            ("커튼 50퍼센트 열어 줄래", "커튼 50퍼센트 열어줘", unverified, None, False),
+            ("커튼 50퍼센트 열어 줄래", "커튼 50퍼센트 열어줘", verified, wrong_scope, False),
         ):
-            with self.subTest(expected=expected, before=before):
+            with self.subTest(original=original, use_corrected=use_corrected, before=before):
                 self.local.async_debug_recognize = AsyncMock(
                     side_effect=lambda message: {corrected: preview, original: before}.get(message.text)
                 )
@@ -136,7 +135,24 @@ class CorrectionTests(IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(self.local.async_debug_recognize.await_args_list[0].args[0].text, corrected)
                 converse.assert_awaited_once()
-                self.assertEqual(converse.await_args.kwargs["text"], expected)
+                self.assertEqual(converse.await_args.kwargs["text"], corrected if use_corrected else original)
+
+    async def test_request_ending_keeps_the_verb_and_terminal_punctuation(self):
+        for original, expected in (
+            ("로봇 청소 시작해주세요.", "로봇 청소 시작해줘."),
+            ("로봇 청소 시작해줄래?", "로봇 청소 시작해줘?"),
+            ("로봇 청소 시작해 주세요", "로봇 청소 시작해줘"),
+            ("로봇 청소 시작해 줄래", "로봇 청소 시작해줘"),
+            ("줄래가 들어간 기기 켜줘", None),
+        ):
+            with self.subTest(original=original):
+                preview = recognition("HassVacuumStart", {"name": "로봇"}, targets={"vacuum.robot": True})
+                self.local.async_debug_recognize = AsyncMock(
+                    side_effect=lambda message: preview if message.text == expected else None
+                )
+                with patch.object(agent_module.conversation, "async_get_agent", return_value=self.local):
+                    corrected = await self.agent._async_preview_joined_request(_ConversationInput(original))
+                self.assertEqual(corrected, expected)
 
     async def test_area_accepts_entity_ids_only_and_rejects_out_of_area_targets(self):
         before = recognition("HassTurnOn", {"domain": "light"}, unmatched={"area": "거실ㄹ"})

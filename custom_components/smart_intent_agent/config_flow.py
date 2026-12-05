@@ -41,7 +41,7 @@ DISABLED = "disabled"
 # Use Korean form labels without a translation bundle. Related file: settings.py.
 _SWITCH_FIELDS = {
     MASTER: "STT 자동 교정",
-    SPACING: "띄어쓰기 교정",
+    SPACING: "동작 교정",
     AREA: "영역 이름 교정",
     NAME: "기기 이름 교정",
 }

@@ -556,6 +556,82 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         converse.assert_awaited_once()
         self.assertEqual(converse.await_args.kwargs["text"], original)
 
+    async def test_action_correction_verifies_exact_split_name_in_the_same_area(self):
+        original = "서재 등 켜 줘"
+        fixed = "서재 등 켜줘"
+        self.areas.append(SimpleNamespace(id="study", name="서재", aliases=[], floor_id="first"))
+        ceiling = Target("name", "light.study", ("천장등", "서재 등"), frozenset({"light"}), area_id="study")
+        desk = Target("name", "light.desk", ("책상 조명",), frozenset({"light"}), area_id="study")
+        duplicate = Target("name", "light.duplicate", ("서재 등",), frozenset({"light"}), area_id="study")
+        out_of_area = Target("name", "light.study", ("서재 등",), frozenset({"light"}), area_id="living_room")
+        partial = recognition("HassTurnOn", {"area": "서재"}, unmatched={"name": "등 "})
+        verified = recognition("HassTurnOn", {"name": "서재 등"}, targets={"light.study": True})
+        area_wide = recognition("HassTurnOn", {"area": "서재", "domain": "light"},
+                                targets={"light.study": True, "light.desk": True})
+        area_with_one = recognition("HassTurnOn", {"area": "서재", "domain": "light"}, targets={"light.study": True})
+        wrong_target = recognition("HassTurnOn", {"name": "서재 등"}, targets={"light.desk": True})
+        wrong_intent = recognition("HassTurnOff", {"name": "서재 등"}, targets={"light.study": True})
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for scoped, preview, options, expected in (
+            ([ceiling], verified, {}, fixed),
+            ([ceiling, desk], verified, {}, fixed),
+            ([ceiling, desk], verified, {NAME: False, AREA: False}, fixed),
+            ([ceiling, desk], verified, {SPACING: False}, original),
+            ([ceiling, desk], area_wide, {}, original),
+            ([ceiling], area_with_one, {}, original),
+            ([ceiling, desk], wrong_target, {}, original),
+            ([ceiling], wrong_intent, {}, original),
+            ([ceiling, duplicate], verified, {}, original),
+            ([out_of_area], verified, {}, original),
+        ):
+            with self.subTest(targets=scoped, preview=preview, options=options):
+                self.targets[:] = scoped
+                self.agent.entry.options = {MASTER: True, **options}
+                previews = {original: partial, fixed: preview}
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
+
+    async def test_exact_split_name_precedes_fuzzy_fragment_and_keeps_explicit_area_commands(self):
+        self.targets.append(Target("name", "light.named", ("거실 장스탠드으",), frozenset({"light"}), area_id="living_room"))
+        original = "거실 장스탠드으 켜 줘"
+        exact = "거실 장스탠드으 켜줘"
+        area_original = "거실에 있는 조명 켜 줘"
+        area_fixed = "거실에 있는 조명 켜줘"
+        previews = {
+            original: recognition("HassTurnOn", {"area": "거실"}, unmatched={"name": "장스탠드으"}),
+            exact: recognition("HassTurnOn", {"name": "거실 장스탠드으"}, targets={"light.named": True}),
+            "거실 장스탠드 켜줘": recognition(
+                "HassTurnOn", {"area": "거실", "name": "장스탠드"}, targets={"light.lamp": True},
+            ),
+            area_original: recognition("HassTurnOn", {"area": "거실"}, unmatched={"name": "조명"}),
+            area_fixed: recognition("HassTurnOn", {"area": "거실", "domain": "light"},
+                                    targets={"light.lamp": True, "light.ceiling": True}),
+        }
+        self.targets.append(Target("name", "light.named_room", ("거실 조명",), frozenset({"light"}), area_id="living_room"))
+        self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for text, expected in ((original, exact), (area_original, area_fixed)):
+            with self.subTest(original=text):
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(_ConversationInput(text), SimpleNamespace(conversation_id="test"))
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], expected)
+
     async def test_partial_success_never_retries(self):
         response = Mock(
             response_type=intent.IntentResponseType.ERROR,

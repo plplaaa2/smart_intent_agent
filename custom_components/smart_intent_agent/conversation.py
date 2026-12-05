@@ -252,8 +252,9 @@ class KoreanIntentAgent(conversation.ConversationEntity):
         )
         correction_debug = None
         if isinstance(default_agent, DefaultAgent):
+            spacing_enabled = options.get(SPACING, SWITCH_DEFAULTS[SPACING])
             timer = timer_request_correction(
-                local_input.text, correct_action=options.get(SPACING, SWITCH_DEFAULTS[SPACING]),
+                local_input.text, correct_action=spacing_enabled,
             )
             if timer is not None:
                 corrected = await self._async_preview_timer_request(local_input, default_agent, timer)
@@ -262,8 +263,24 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     return await finish_local(result, "local_timer_correction_first")
             else:
                 original = None
-                if options.get(NAME, SWITCH_DEFAULTS[NAME]) or options.get(AREA, SWITCH_DEFAULTS[AREA]):
+                check_names = options.get(NAME, SWITCH_DEFAULTS[NAME]) or options.get(AREA, SWITCH_DEFAULTS[AREA])
+                has_action_candidate = spacing_enabled and bool(request_ending_candidates(local_input.text))
+                if check_names or has_action_candidate:
                     original = await default_agent.async_debug_recognize(local_input) or {}
+                # Prefer a full registered name before ranking only the unresolved fragment.
+                # Related files: correction.py, settings.py.
+                split_targets = (
+                    self._exact_split_name_targets(local_input.text, original)
+                    if original and has_action_candidate else set()
+                )
+                if len(split_targets) == 1:
+                    corrected = await self._async_preview_normalized_request(
+                        local_input, agent=default_agent, original=original, split_entity_id=next(iter(split_targets)),
+                    )
+                    if corrected is not None:
+                        result = await traced_converse(text=corrected, stage="local_exact_name_first")
+                        return await finish_local(result, "local_exact_name_first")
+                if check_names and not split_targets:
                     correction_debug = await self._async_check_correction(
                         local_input, default_agent, original=original,
                     )
@@ -277,7 +294,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                             return await finish_local(result, "local_correction_first", correction_debug)
                 # Keep an unverified entity correction from becoming an area action. Related file: correction.py.
                 name_candidate = correction_debug and correction_debug.get("candidate_entity_id")
-                if options.get(SPACING, SWITCH_DEFAULTS[SPACING]) and not name_candidate:
+                if spacing_enabled and not split_targets and not name_candidate:
                     corrected = await self._async_preview_normalized_request(
                         local_input, agent=default_agent, original=original,
                     )
@@ -338,6 +355,7 @@ class KoreanIntentAgent(conversation.ConversationEntity):
     async def _async_preview_normalized_request(
         self, user_input: conversation.ConversationInput, *,
         agent: DefaultAgent | None = None, original: dict | None = None,
+        split_entity_id: str | None = None,
     ) -> str | None:
         candidates = request_ending_candidates(user_input.text)
         query_ending = not candidates
@@ -381,9 +399,49 @@ class KoreanIntentAgent(conversation.ConversationEntity):
 
             if original is None:
                 original = await agent.async_debug_recognize(local_input) or {}
-            if not original or _preserves_action_spacing_scope(original, preview):
+            if split_entity_id is not None:
+                original_slots = _slot_values(original)
+                area = original_slots.pop("area", None)
+                resolved = _slot_values(preview)
+                if (
+                    preview.get("intent") == original.get("intent") and area is not None
+                    and isinstance(resolved.pop("name", None), str)
+                    and resolved.pop("area", area) == area and resolved == original_slots
+                    and targets.keys() == {split_entity_id}
+                    and targets[split_entity_id].get("matched") is True
+                ):
+                    return corrected
+            elif not original or _preserves_action_spacing_scope(original, preview):
                 return corrected
         return None
+
+    # Reassemble adjacent slots only when they name an exposed entity in the recognized area.
+    # Related files: correction.py, settings.py.
+    def _exact_split_name_targets(self, text: str, original: dict) -> set[str]:
+        intent_name = original.get("intent", {}).get("name")
+        unmatched = original.get("unmatched_slots", {})
+        if (
+            intent_name not in {"HassTurnOn", "HassTurnOff"}
+            or original.get("match") or original.get("targets") or unmatched.keys() != {"name"}
+        ):
+            return set()
+        area = original.get("details", {}).get("area", {}).get("text")
+        name = unmatched["name"]
+        if not isinstance(area, str) or not area.strip() or not isinstance(name, str) or not name.strip():
+            return set()
+        spoken_name = " ".join(f"{area} {name}".casefold().split())
+        utterance = " ".join(text.casefold().split())
+        if f" {utterance} ".count(f" {spoken_name} ") != 1:
+            return set()
+
+        scoped = self._scoped_targets(self._correction_targets(), _slot_values(original), intent_name)
+        return {
+            target.identity for target in scoped if target.kind == "name"
+            and any(
+                isinstance(label, str) and " ".join(label.casefold().split()) == spoken_name
+                for label in target.labels
+            )
+        }
 
     # Verify timer scope and duration slots before dispatch. Related file: correction.py.
     async def _async_preview_timer_request(

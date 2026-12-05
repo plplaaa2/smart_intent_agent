@@ -12,6 +12,7 @@ from custom_components.smart_intent_agent import conversation as agent_module
 from custom_components.smart_intent_agent.conversation import KoreanIntentAgent
 from custom_components.smart_intent_agent.correction import (
     Target,
+    named_state_query,
     normalize_query_ending,
     normalize_timer_duration,
     parse_korean_integer,
@@ -107,6 +108,22 @@ class SpacingTests(TestCase):
         for text in ("타이머 종료?", "타이머 오 분 뒤 조명 종료", "오디오 종료", "타이머 종료 타이머 종료"):
             with self.subTest(text=text):
                 self.assertIsNone(timer_request_correction(text, correct_action=True))
+
+    def test_named_state_query_parses_predicates_and_excludes_explicit_scope(self):
+        for text, expected in (
+            ("터재 창문 열려 있어?", ("터재 창문", {"open", "on", "unlocked"})),
+            ("터재 창문 닫혀있니", ("터재 창문", {"closed", "off"})),
+            ("서지 등 상태가 켜져 있어", ("서지 등", {"on"})),
+            ("서지 등 상태 어때", ("서지 등", set())),
+            ("현간문 잠겨 있어", ("현간문", {"locked", "off"})),
+            ("거실 동작 센서 감지됐어", ("거실 동작 센서", {"on"})),
+            ("서지에 있는 조명 켜져 있어", None),
+            ("모든 서재 조명 꺼져 있어", None),
+            ("2층 창문 열려 있어", None),
+            ("서지 등 켜줘", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(named_state_query(text), expected)
 
 
 
@@ -398,6 +415,83 @@ class CorrectionTests(IsolatedAsyncioTestCase):
         after = recognition("HassGetState", {"state": "on", "name": "천장등"}, targets={"light.ceiling": False})
         result = await self.corrected("천장드응 켜져 있어", "천장등 켜져 있어", before, after)
         self.assertTrue(result["verified_entity"])
+
+    async def test_state_query_corrects_a_name_before_the_first_request(self):
+        self.targets.extend([
+            Target("name", "binary_sensor.study_window", ("서재 창문",), frozenset({"binary_sensor"})),
+            Target("name", "cover.kitchen_window", ("주방 창문",), frozenset({"cover"})),
+            Target("name", "light.study", ("서재 등",), frozenset({"light"})),
+            Target("name", "light.lobby", ("로비 등",), frozenset({"light"})),
+        ])
+        hit = Mock(response_type=intent.IntentResponseType.ACTION_DONE, error_code=None, success_results=[], speech={})
+        hit.as_dict.return_value = {"response_type": "action_done", "data": {}}
+        for original, fixed, name, raw_slots, state, target, matched, options in (
+            ("터재 창문 열려 있어", "서재 창문 열려 있어", "서재 창문", None, "on", "binary_sensor.study_window", False, {}),
+            ("터재 창문 닫혀 있니", "서재 창문 닫혀 있니", "서재 창문", None, "off", "binary_sensor.study_window", True,
+             {SPACING: False}),
+            ("주방 장문 열려 있어", "주방 창문 열려 있어", "주방 창문", None, "open", "cover.kitchen_window", False, {}),
+            ("주방 장문 닫혀 있어", "주방 창문 닫혀 있어", "주방 창문", None, "closed", "cover.kitchen_window", True, {}),
+            ("서지 등 켜져 있어", "서재 등 켜져 있어", "서재 등", {"domain": "light", "state": "on"},
+             "on", "light.study", False, {AREA: False}),
+            ("노비 등 꺼져 있어", "로비 등 꺼져 있어", "로비 등", {"domain": "light", "state": "off"},
+             "off", "light.lobby", False, {}),
+            ("서지 등 상태 어때", "서재 등 상태 어때", "서재 등", {"domain": "light"}, None, "light.study", True, {}),
+        ):
+            with self.subTest(original=original):
+                self.agent.entry.options = {MASTER: True, **options}
+                slots = {"name": name}
+                if state is not None:
+                    slots["state"] = state
+                previews = {fixed: recognition("HassGetState", slots, targets={target: matched})}
+                if raw_slots is not None:
+                    previews[original] = recognition("HassGetState", raw_slots, unmatched={"area": original.split()[0]})
+                self.local.async_debug_recognize = AsyncMock(side_effect=lambda message: previews.get(message.text))
+                converse = AsyncMock(return_value=SimpleNamespace(response=hit))
+                with (
+                    patch.object(agent_module.conversation, "async_converse", converse),
+                    patch.object(agent_module.conversation, "async_get_agent", return_value=self.local),
+                ):
+                    await self.agent._async_handle_message(
+                        _ConversationInput(original), SimpleNamespace(conversation_id="test")
+                    )
+                converse.assert_awaited_once()
+                self.assertEqual(converse.await_args.kwargs["text"], fixed)
+
+    async def test_state_query_rejects_wrong_conditions_and_ambiguous_targets(self):
+        original = "터재 창문 열려 있어"
+        fixed = "서재 창문 열려 있어"
+        self.targets.append(Target("name", "binary_sensor.study_window", ("서재 창문",), frozenset({"binary_sensor"})))
+        for preview in (
+            recognition("HassTurnOn", {"name": "서재 창문", "state": "on"}, targets={"binary_sensor.study_window": True}),
+            recognition("HassGetState", {"name": "서재 창문", "state": "off"}, targets={"binary_sensor.study_window": True}),
+            recognition("HassGetState", {"name": "서재 창문"}, targets={"binary_sensor.study_window": True}),
+            recognition("HassGetState", {"name": "서재 창문", "state": "on"}, targets={"binary_sensor.other_window": True}),
+            recognition("HassGetState", {"name": "서재 창문", "state": "on"}, targets={}),
+            recognition("HassGetState", {"name": "서재 창문", "state": "on"},
+                        targets={"binary_sensor.study_window": False, "binary_sensor.other_window": True}),
+        ):
+            with self.subTest(preview=preview):
+                result = await self.corrected(original, fixed, None, preview)
+                self.assertFalse(result["verified_entity"])
+
+        verified = recognition("HassGetState", {"name": "서재 창문", "state": "on"}, targets={"binary_sensor.study_window": False})
+        self.agent.entry.options[NAME] = False
+        self.assertIsNone(await self.corrected(original, fixed, None, verified))
+        self.agent.entry.options[NAME] = True
+        self.targets.append(Target("name", "binary_sensor.other_window", ("서재 창문",), frozenset({"binary_sensor"})))
+        result = await self.corrected(original, fixed, None, verified)
+        self.assertEqual(result["reason"], "ambiguous_target")
+        self.local.async_debug_recognize.assert_awaited_once()
+
+    async def test_explicit_area_state_query_keeps_the_area_scope(self):
+        original = "거실ㄹ에 있는 조명 꺼져 있어"
+        fixed = "거실에 있는 조명 꺼져 있어"
+        before = recognition("HassGetState", {"domain": "light", "state": "off"}, unmatched={"area": "거실ㄹ"})
+        after = recognition("HassGetState", {"domain": "light", "state": "off", "area": "거실"},
+                            targets={"light.lamp": False, "light.ceiling": True})
+        result = await self.corrected(original, fixed, before, after)
+        self.assertTrue(result["verified_area"])
+        self.assertEqual(result["corrected_text"], fixed)
 
     async def test_floor_limits_name_correction_without_an_area(self):
         before = recognition("HassLightSet", {"floor": "1층", "brightness": 50}, unmatched={"name": "장스탠드으"})

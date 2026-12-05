@@ -17,6 +17,45 @@ _SPACING_COMMAND = re.compile(
 # Build one exact state query for an exposed entity. Related file: conversation.py.
 _STATE_QUESTION = re.compile(r"(?P<name>.+?)\s+어때(?:요)?[?？.!。]?$")
 
+# Recognize explicit read-only state expressions even when HA cannot locate a name slot.
+# Related file: conversation.py.
+_STATE_EXISTS = r"[ \t]*(?:있어|있니|있나요)"
+_NAMED_STATE_QUERIES = {
+    "powered_on": (rf"(?:켜져|켜짐|켬){_STATE_EXISTS}|켜졌(?:어|니|나요)", frozenset({"on"})),
+    "powered_off": (rf"(?:꺼져|꺼짐|끔){_STATE_EXISTS}|꺼졌(?:어|니|나요)", frozenset({"off"})),
+    "opened": (rf"(?:열려|열림|걷혀|걷음){_STATE_EXISTS}|열렸(?:어|니|나요)", frozenset({"open", "on", "unlocked"})),
+    "closed": (rf"(?:닫혀|닫힘|침){_STATE_EXISTS}|닫혔(?:어|니|나요)", frozenset({"closed", "off"})),
+    "opening": (rf"(?:여는 중|걷는 중){_STATE_EXISTS}", frozenset({"opening"})),
+    "closing": (rf"(?:닫는 중|치는 중){_STATE_EXISTS}", frozenset({"closing"})),
+    "locked": (rf"(?:잠겨|잠김|잠금 설정(?:되어)?|잠금){_STATE_EXISTS}|잠겼(?:어|니|나요)", frozenset({"locked", "off"})),
+    "unlocked": (rf"잠금 해제(?:되어)?{_STATE_EXISTS}", frozenset({"unlocked", "on"})),
+    "detected": (r"(?:감지(?:됨)?|누수|진동 감지|탬퍼 감지)됐어", frozenset({"on"})),
+    "cleared": (r"(?:감지\s*해제(?:됨)?|없음|건조)됐어", frozenset({"off"})),
+    "current": (r"상태[가는은]?[ \t]*(?:어때(?:요)?|어떠니|어떤가요|알려[ \t]*줘|알아|아니)", frozenset()),
+}
+_NAMED_STATE_QUERY = re.compile(
+    r"\s*(?P<name>.+?)\s+(?:상태가\s+)?(?:"
+    + "|".join(f"(?P<{kind}>{pattern})" for kind, (pattern, _) in _NAMED_STATE_QUERIES.items())
+    + r")[.!?。！？]*\s*$"
+)
+_STATE_QUERY_SCOPE = re.compile(
+    r"(?:^|\s)(?:모든|전체|전부|모두|여기|이곳|이\s+방)(?=\s|$)"
+    r"|(?:에|에서|에는|의)\s+"
+    r"|(?:^|\s)(?:지하\s*)?(?:[0-9]+|[일이삼사오육칠팔구십한두세네]+)\s*층(?=\s|$)"
+)
+
+
+def named_state_query(text: str) -> tuple[str, frozenset[str]] | None:
+    """Return the name span and allowed state values for a single-entity query."""
+    match = _NAMED_STATE_QUERY.fullmatch(text)
+    if match is None or match.lastgroup is None:
+        return None
+    name = match["name"].strip()
+    if not name or _STATE_QUERY_SCOPE.search(name):
+        return None
+    return name, _NAMED_STATE_QUERIES[match.lastgroup][1]
+
+
 # Normalize only documented query endings without changing question scope. Related file: conversation.py.
 _QUERY_ENDINGS = {
     "있니": "있어",

@@ -23,6 +23,7 @@ from .correction import (
     area_candidate,
     exact_state_candidate,
     name_slot_candidate,
+    named_state_query,
     normalize_query_ending,
     request_ending_candidates,
     timer_request_correction,
@@ -519,16 +520,32 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                     break
         unmatched = original.get("unmatched_slots", {})
         intent_name = original.get("intent", {}).get("name")
+        # Recover an entire device name when a read-only query has no usable name slot.
+        # Related files: correction.py, settings.py.
+        original_slots = _slot_values(original)
+        state_debug = None
+        if correct_name and (
+            not original or (
+                intent_name == "HassGetState" and not original.get("match") and not original.get("targets")
+                and unmatched.keys() == {"area"} and original_slots.keys() <= {"domain", "state"}
+            )
+        ):
+            state_debug = await self._async_preview_named_state(user_input, default_agent, original_slots)
+            if state_debug and state_debug.get("verified_entity"):
+                return state_debug
+
         # Gate each name correction by its option and unresolved slot. Related files: settings.py, correction.py.
         correct_name = correct_name and unmatched.keys() == {"name"} and isinstance(unmatched["name"], str)
         correct_area = correct_area and "area" in unmatched
         if not intent_name or not (correct_name or correct_area):
-            return None
+            return state_debug
 
         targets = self._correction_targets()
         diagnostics: dict[str, object] = {"mode": "correction_preview"}
+        if state_debug is not None:
+            diagnostics["state_name_correction"] = state_debug
         if correct_name:
-            names = self._scoped_targets(targets, _slot_values(original), intent_name)
+            names = self._scoped_targets(targets, original_slots, intent_name)
             if intent_name == "HassTurnOn" and original.get("sentence_template") in _SCENE_TEMPLATES:
                 names = [target for target in names if "scene" in target.domains]
             correction = name_slot_candidate(
@@ -567,6 +584,52 @@ class KoreanIntentAgent(conversation.ConversationEntity):
                 **(diagnostics if options.get(DEBUG, False) else self._summary_debug(diagnostics)),
             },
         )
+        return diagnostics
+
+    # Require the same state question and one exposed entity, including a negative answer.
+    # Related files: correction.py, settings.py.
+    async def _async_preview_named_state(
+        self, user_input: conversation.ConversationInput, agent: DefaultAgent, original_slots: dict[str, object],
+    ) -> dict[str, object] | None:
+        query = named_state_query(user_input.text)
+        if query is None:
+            return None
+        name, states = query
+        targets = self._scoped_targets(self._correction_targets(), original_slots, "HassGetState")
+        correction = name_slot_candidate(
+            user_input.text, name, targets, similarity_score(self.entry.options, NAME_THRESHOLD), allow_exact=True,
+        )
+        diagnostics: dict[str, object] = {
+            **correction.details, "mode": "state_name_correction", "corrected_text": correction.candidate,
+        }
+        if correction.candidate is None:
+            return diagnostics
+
+        candidates = [text for text, _ in self._target_ending_candidates(correction.candidate)]
+        candidates.append(correction.candidate)
+        expected_slots = {"name", "state"} if states else {"name"}
+        entity_id = correction.details["candidate_entity_id"]
+        for text in candidates:
+            if text == user_input.text:
+                continue
+            preview = await agent.async_debug_recognize(replace(user_input, text=text)) or {}
+            values = _slot_values(preview)
+            state = values.get("state")
+            verified = bool(
+                preview.get("match") and not preview.get("unmatched_slots")
+                and preview.get("intent", {}).get("name") == "HassGetState"
+                and values.keys() == expected_slots and isinstance(values.get("name"), str)
+                and (not states or (isinstance(state, str) and state in states))
+                and ("state" not in original_slots or original_slots["state"] == state)
+                and self._verified_targets(preview, targets, "HassGetState") == {entity_id}
+            )
+            diagnostics.update({
+                "corrected_text": text, "preview_details": preview,
+                "intent_preview": "matched" if verified else "unverified", "verified_entity": verified,
+            })
+            if verified:
+                diagnostics["decision"] = "verified"
+                break
         return diagnostics
 
     # Normalize the ending independently of the area and name spans. Related file: correction.py.
